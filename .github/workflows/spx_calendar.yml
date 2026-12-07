@@ -1,0 +1,59 @@
+name: SPX calendar research
+"on":
+  schedule:
+    - cron: '17 7 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '17 13 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '17 9 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '17 11 * * 1-5'
+      timezone: 'America/New_York'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'self-test / calendar / test-notification'
+        type: choice
+        options:
+          - self-test
+          - calendar
+          - test-notification
+        default: self-test
+permissions:
+  contents: read
+concurrency:
+  group: spx-calendar-${{ github.event_name }}
+  cancel-in-progress: false
+jobs:
+  calendar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python spx_calendar.py --mode self-test
+      - name: Calendar or notification
+        if: github.event_name == 'schedule' || inputs.mode != 'self-test'
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          RUN_MODE: ${{ inputs.mode || 'calendar' }}
+          SCHEDULE: ${{ github.event.schedule }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = schedule ]; then
+            scope=month
+            if [ "$SCHEDULE" = "17 9 * * 1-5" ]; then scope=holiday; fi
+            if [ "$SCHEDULE" = "17 7 * * 1-5" ]; then scope=macro-am; fi
+            if [ "$SCHEDULE" = "17 13 * * 1-5" ]; then scope=macro-pm; fi
+            if [ -n "$DISCORD_WEBHOOK" ]; then
+              python spx_calendar.py --mode calendar --scope "$scope" --notify
+            else
+              python spx_calendar.py --mode calendar --scope "$scope"
+              echo 'Discord not configured; calendar preview only'
+            fi
+          else
+            python spx_calendar.py --mode "$RUN_MODE"
+          fi
