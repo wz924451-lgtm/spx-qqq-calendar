@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""SPX 日历研究：月末/季末大波动 + 特殊日期单日方向统计。
+不下单。无实时行情时只发送日期提醒，不声称已预测涨跌或波动。
+"""
+import argparse
+import json
+import os
+from datetime import date, timedelta
+from pathlib import Path
+from urllib.request import Request, urlopen
+import numpy as np
+import pandas as pd
+import month_end as me
+import macro_events as macro
+import published_stats as published
+
+NY=me.NY
+
+def exchange_schedule(start,end):
+    import exchange_calendars as xc
+    ex=xc.get_calendar('XNYS',start=str(start),end=str(end))
+    s=ex.schedule.loc[str(start):str(end)]
+    op='open' if 'open' in s else 'market_open'
+    cl='close' if 'close' in s else 'market_close'
+    return pd.DataFrame({'date':s.index.date,'open':pd.to_datetime(s[op].to_numpy(),utc=True).tz_convert(NY),
+                         'close':pd.to_datetime(s[cl].to_numpy(),utc=True).tz_convert(NY)})
+
+def observed(d):
+    return d-timedelta(days=1) if d.weekday()==5 else d+timedelta(days=1) if d.weekday()==6 else d
+
+def thanksgiving(y):
+    d=date(y,11,1)
+    return d+timedelta(days=(3-d.weekday())%7+21)
+
+def holiday_events(cal):
+    """回测按事件分类；9/11遇休市跳过，不把下一日冒充9/11。"""
+    cal=cal.sort_values('date').reset_index(drop=True)
+    dates=list(cal.date); lookup={d:i for i,d in enumerate(dates)}
+    if not dates: return []
+    ev=[]
+    def add(name,d):
+        i=lookup.get(d,-1)
+        if i>0:
+            prev=cal.iloc[i-1]; row=cal.iloc[i]
+            ev.append(dict(event=name,target_date=d,layout_date=prev.date,layout_open=prev.open,layout_close=prev.close,
+                           target_open=row.open,target_close=row.close))
+    def adjacent(anchor,before_name=None,after_name=None):
+        # 不用研究区间边缘不完整的日期推断节日前后。
+        if not (dates[0]<anchor<dates[-1]): return
+        before=[d for d in dates if d<anchor]; after=[d for d in dates if d>anchor]
+        if anchor in lookup: return  # 日历异常或节日并未休市
+        if before_name and before: add(before_name,before[-1])
+        if after_name and after: add(after_name,after[0])
+    for y in range(dates[0].year,dates[-1].year+1):
+        add('sep11',date(y,9,11))
+        adjacent(thanksgiving(y),'thanksgiving_eve','black_friday')
+        adjacent(observed(date(y,12,25)),'christmas_eve','post_christmas')
+        adjacent(observed(date(y,7,4)),'independence_eve')
+        adjacent(observed(date(y,1,1)),None,'new_year_first')
+    return sorted(ev,key=lambda r:(r['target_date'],r['event']))
+
+# Reference idea (not copied code): QuantConnect, Pre Holiday Effect
+# https://www.quantconnect.com/research/15301/pre-holiday-effect/
+# Adaptation: use two actual exchange sessions, not a two-calendar-day lookahead.
+PREHOLIDAY_LABELS={'new_year':'元旦','independence':'独立日','thanksgiving':'感恩节','christmas':'圣诞节'}
+
+def preholiday_windows(cal):
+    """Two actual sessions before each of the four covered exchange holidays.
+    Require surrounding calendar coverage; do not infer closure from missing bars.
+    """
+    cal=cal.sort_values('date').reset_index(drop=True)
+    dates=list(cal.date)
+    if not dates: return []
+    windows=[]
+    for year in range(dates[0].year,dates[-1].year+1):
+        anchors={'new_year':observed(date(year,1,1)),
+                 'independence':observed(date(year,7,4)),
+                 'thanksgiving':thanksgiving(year),
+                 'christmas':observed(date(year,12,25))}
+        for holiday,anchor in anchors.items():
+            if not (dates[0]<anchor<dates[-1]) or anchor in dates: continue
+            before=cal[cal.date<anchor]
+            if len(before)<2: continue
+            first,last=before.iloc[-2],before.iloc[-1]
+            windows.append(dict(holiday=holiday,holiday_date=anchor,
+                                first_date=first.date,last_date=last.date,
+                                first_open=first.open,first_close=first.close,
+                                last_open=last.open,last_close=last.close))
+    return sorted(windows,key=lambda x:x['holiday_date'])
+
+def preholiday_backtest(bars,cal,symbol='SPX'):
+    """Independent underlying-price benchmark, open of T-2 to close of T-1."""
+    events=[]; skipped=[]
+    for e in preholiday_windows(cal):
+        idx1=pd.date_range(e['first_open'],e['first_close']-pd.Timedelta(minutes=1),freq='min')
+        idx2=pd.date_range(e['last_open'],e['last_close']-pd.Timedelta(minutes=1),freq='min')
+        idx=idx1.append(idx2)
+        if not idx.isin(bars.index).all():
+            skipped.append(dict(symbol=symbol,holiday=e['holiday'],holiday_date=e['holiday_date'],
+                                reason='missing_preholiday_session_or_minute'))
+            continue
+        day1=bars.loc[idx1]; day2=bars.loc[idx2]; block=bars.loc[idx]
+        entry=float(day1.open.iloc[0]); middle=float(day1.close.iloc[-1])
+        next_open=float(day2.open.iloc[0]); exit_price=float(day2.close.iloc[-1])
+        events.append(dict(**e,symbol=symbol,entry_reference=entry,exit_reference=exit_price,
+                           first_day_pct=(middle/entry-1)*100,
+                           overnight_pct=(next_open/middle-1)*100,
+                           last_day_pct=(exit_price/next_open-1)*100,
+                           return_pct=(exit_price/entry-1)*100,up=int(exit_price>entry),
+                           max_adverse_pct=max(0.,(1-float(block.low.min())/entry)*100),
+                           max_favorable_pct=max(0.,(float(block.high.max())/entry-1)*100)))
+    df=pd.DataFrame(events)
+    summary=[]
+    if not df.empty:
+        for (sym,holiday),g in df.groupby(['symbol','holiday']):
+            summary.append(dict(symbol=sym,holiday=holiday,samples=len(g),
+                                up_rate=g.up.mean(),mean_return_pct=g.return_pct.mean(),
+                                median_return_pct=g.return_pct.median(),
+                                mean_first_day_pct=g.first_day_pct.mean(),
+                                mean_last_day_pct=g.last_day_pct.mean(),
+                                mean_overnight_pct=g.overnight_pct.mean(),
+                                median_adverse_pct=g.max_adverse_pct.median()))
+    return df,pd.DataFrame(summary),pd.DataFrame(skipped,columns=['symbol','holiday','holiday_date','reason'])
+
+def confirmed_low_candidate(prior):
+    """研究候选：首个严格5分钟局部低点，左右各2根；右侧收盘后下一根1分钟开盘作参考。
+    不以事后最低点当成交价；无确认则不产生候选。不用于实时下单。
+    """
+    if len(prior)<26: return None
+    # The input is a complete session aligned from its exchange open.
+    n=len(prior)//5
+    if n<5: return None
+    lows=prior.low.iloc[:n*5].to_numpy().reshape(n,5).min(axis=1)
+    for i in range(2,n-2):
+        if all(lows[i]<lows[j] for j in (i-2,i-1,i+1,i+2)):
+            k=(i+3)*5 # both right-side 5m candles have closed
+            if k<len(prior):
+                return prior.index[k],float(prior.open.iloc[k]),float(lows[i])
+    return None
+
+def holiday_backtest(bars,cal):
+    events=[]; skipped=[]
+    for e in holiday_events(cal):
+        t=pd.Timestamp(e['target_open']); c=pd.Timestamp(e['target_close'])
+        prev=pd.Timestamp(e['layout_close'])-pd.Timedelta(minutes=1)
+        idx=pd.date_range(t,c-pd.Timedelta(minutes=1),freq='min')
+        if prev not in bars.index or not idx.isin(bars.index).all():
+            skipped.append({'event':e['event'],'target_date':e['target_date'],'reason':'missing_prior_close_or_target_minutes'}); continue
+        anchor=float(bars.loc[prev,'close']); day=bars.loc[idx]
+        op=float(day.open.iloc[0]); cl=float(day.close.iloc[-1])
+        maxup=float(day.high.max())-anchor; maxdown=anchor-float(day.low.min())
+        r=dict(**e,entry_reference_spx=anchor,target_open_spx=op,target_close_spx=cl,
+               overnight_points=op-anchor,intraday_points=cl-op,close_points=cl-anchor,
+               overnight_pct=(op/anchor-1)*100,intraday_pct=(cl/op-1)*100,close_pct=(cl/anchor-1)*100,
+               max_up_points=maxup,max_down_points=maxdown,
+               high_time=day.high.idxmax().isoformat(),low_time=day.low.idxmin().isoformat(),
+               up=int(cl>anchor))
+        # The original previous-close reference remains the control group.
+        # Whole layout-session low is hindsight only, not an executable entry.
+        prior_idx=pd.date_range(pd.Timestamp(e['layout_open']),prev,freq='min')
+        r['layout_complete']=int(prior_idx.isin(bars.index).all())
+        r['confirmed_low_candidate']=0
+        if r['layout_complete']:
+            layout=bars.loc[prior_idx]
+            r['hindsight_day_low']=float(layout.low.min())
+            candidate=confirmed_low_candidate(layout)
+            if candidate:
+                ct,cp,pl=candidate
+                r.update(confirmed_low_candidate=1,candidate_time=ct.isoformat(),
+                         candidate_reference_spx=cp,candidate_pivot_low=pl,
+                         candidate_to_target_close_points=cl-cp,
+                         candidate_to_target_close_pct=(cl/cp-1)*100,
+                         candidate_max_adverse_points=max(0.,cp-min(float(layout.loc[ct:].low.min()),float(day.low.min()))))
+        for n in (10,20,30,40):
+            r[f'close_up_{n}']=int(cl-anchor>=n)
+            r[f'touch_up_{n}']=int(maxup>=n)
+        events.append(r)
+    df=pd.DataFrame(events)
+    summaries=[]
+    if not df.empty:
+        for name,g in df.groupby('event'):
+            complete=g[g.layout_complete==1]
+            picks=g[g.confirmed_low_candidate==1]
+            summaries.append(dict(event=name,samples=len(g),layout_complete_samples=len(complete),candidate_samples=len(picks),
+                  candidate_up_rate=(picks.candidate_to_target_close_points>0).mean() if len(picks) else np.nan,
+                  candidate_mean_close_pct=picks.candidate_to_target_close_pct.mean() if len(picks) else np.nan,
+                  up_rate=g.up.mean(),mean_close_pct=g.close_pct.mean(),
+                  median_close_pct=g.close_pct.median(),mean_overnight_pct=g.overnight_pct.mean(),
+                  mean_intraday_pct=g.intraday_pct.mean(),median_max_up_points=g.max_up_points.median(),
+                  median_max_down_points=g.max_down_points.median(),
+                  **{f'close_up_{n}_rate':g[f'close_up_{n}'].mean() for n in (10,20,30,40)},
+                  **{f'touch_up_{n}_rate':g[f'touch_up_{n}'].mean() for n in (10,20,30,40)}))
+    return df,pd.DataFrame(summaries),pd.DataFrame(skipped,columns=['event','target_date','reason'])
+
+LABELS={'sep11':'9·11纪念日','thanksgiving_eve':'感恩节前','black_friday':'黑色星期五',
+        'christmas_eve':'圣诞节前','post_christmas':'圣诞节后','independence_eve':'独立日前','new_year_first':'新年首个交易日'}
+
+def reminders(cal,today,scope='all'):
+    cal=cal.sort_values('date')
+    if today not in set(cal.date): return []
+    lines=[]
+    months=cal.groupby(pd.to_datetime(cal.date).dt.to_period('M'))
+    for _,g in months:
+        r=g.iloc[-1]
+        if r.date==today and scope in ('all','month'):
+            q=today.month in (3,6,9,12)
+            t=pd.Timestamp(r.close)-pd.Timedelta(minutes=30 if q else 10)
+            lines.append(f"{'季末30分钟' if q else '普通月末10分钟'}｜{t:%H:%M} ET｜SPXW 当天到期，上下虚值10点双买观察（尚无实时波动判断）")
+    for e in holiday_events(cal):
+        if scope not in ('all','holiday'): continue
+        target=e['target_date']
+        if e['layout_date']==today:
+            lines.append(f"{LABELS[e['event']]}｜目标交易日 {target}｜今天正常交易时段全天观察低点，不必等尾盘；候选合约为目标日到期 SPXW，方向研究：做多（人工确认，不是自动买入信号）")
+        if target==today:
+            lines.append(f"{LABELS[e['event']]}｜目标交易日，{pd.Timestamp(e['target_close']):%H:%M} ET 结束｜不跨目标日持仓")
+    if scope in ('all','holiday'):
+        for e in preholiday_windows(cal):
+            if today in (e['first_date'],e['last_date']):
+                stage='倒数第二个交易日' if today==e['first_date'] else '最后一个交易日'
+                lines.append(f"节前效应对照｜{PREHOLIDAY_LABELS[e['holiday']]}｜{stage}｜两日窗口 {e['first_date']} 至 {e['last_date']}｜研究方向：做多标的（仅日历观察，不新增交易指令）")
+    return lines
+
+def send_discord(message):
+    hook=os.getenv('DISCORD_WEBHOOK','').strip()
+    if not hook: raise RuntimeError('DISCORD_WEBHOOK 未配置')
+    # No URL or response body in logs (webhook URL is a credential).
+    try:
+        req=Request(hook,data=json.dumps({'content':message,'allowed_mentions':{'parse':[]}},ensure_ascii=False).encode(),headers={'Content-Type':'application/json','User-Agent':'SPXCalendarResearch/1.0'},method='POST')
+        with urlopen(req,timeout=20) as r:
+            if not 200<=r.status<300: raise RuntimeError('Discord HTTP error')
+    except Exception:
+        raise RuntimeError('Discord 通知失败，请检查密钥和频道权限') from None
+
+def run_backtest(args):
+    bars=me.load_bars(args.bars,args.tz,args.bar_end)
+    cal=me.calendar(bars,args.calendar)
+    e,paths,skip=me.analyze(bars,cal)
+    if not e.empty:
+        e=me.attach_external(e,args.features)
+        e,ap=me.walk_forward(e,paths); s=me.summarize(e); check=me.probability_check(e)
+    else:
+        ap=s=check=pd.DataFrame()
+    he,hs,hskip=holiday_backtest(bars,cal)
+    pe,ps,pskip=preholiday_backtest(bars,cal)
+    if args.spy_bars:
+        spy=me.load_bars(args.spy_bars,args.tz,args.bar_end)
+        se,ss,sk=preholiday_backtest(spy,cal,'SPY')
+        pe=pd.concat([pe,se],ignore_index=True)
+        ps=pd.concat([ps,ss],ignore_index=True)
+        pskip=pd.concat([pskip,sk],ignore_index=True)
+    out=Path(args.out); out.mkdir(parents=True,exist_ok=True)
+    for name,df in [('month_end_events',e),('month_end_summary',s),('month_end_analogs',ap),
+      ('month_end_probability_check',check),('month_end_skipped',skip),('holiday_events',he),
+      ('holiday_summary',hs),('holiday_skipped',hskip),('preholiday_events',pe),('preholiday_summary',ps),('preholiday_skipped',pskip)]:
+        df.to_csv(out/f'{name}.csv',index=False,encoding='utf-8-sig')
+    published.write_csv(out)
+    print(f'Month-end events: {len(e)}; holiday events: {len(he)} (underlying only, no options P&L).')
+    if e.empty and he.empty and pe.empty: raise SystemExit('没有完整样本，检查CSV与交易日历。')
+
+def self_test():
+    me.self_test()
+    # Synthetic exchange sessions for a controlled November/December/New Year test.
+    dates=[date(2024,11,25),date(2024,11,26),date(2024,11,27),date(2024,11,29),
+           date(2024,12,23),date(2024,12,24),date(2024,12,26),date(2024,12,31),date(2025,1,2),date(2025,1,3)]
+    cal=pd.DataFrame([dict(date=d,open=pd.Timestamp(f'{d} 09:30',tz=NY),
+             close=pd.Timestamp(f'{d} {"13:00" if (d.month,d.day) in [(11,29),(12,24)] else "16:00"}',tz=NY)) for d in dates])
+    ev={r['event']:r for r in holiday_events(cal)}
+    assert ev['black_friday']['layout_date']==date(2024,11,27)
+    assert ev['thanksgiving_eve']['layout_date']==date(2024,11,26)
+    assert ev['post_christmas']['layout_date']==date(2024,12,24)
+    assert ev['new_year_first']['layout_date']==date(2024,12,31)
+    d=[]
+    for i,r in cal.iterrows():
+        for t in pd.date_range(r.open,r.close-pd.Timedelta(minutes=1),freq='min'):
+            p=5000+i*5
+            d.append(dict(timestamp=t,open=p,high=p+3,low=p-3,close=p))
+    bars=pd.DataFrame(d).set_index('timestamp')
+    he,hs,skip=holiday_backtest(bars,cal)
+    assert len(he)==5 and skip.empty and he.close_points.eq(5).all() and he.intraday_points.eq(0).all()
+    assert reminders(cal,date(2024,12,31)) and any('季末30分钟' in x for x in reminders(cal,date(2024,12,31)))
+    assert any('12:50' in x for x in reminders(cal,date(2024,11,29)))
+    assert reminders(cal,date(2024,12,25))==[]
+    assert all('季末' not in x for x in reminders(cal,date(2024,12,31),'holiday'))
+    assert len(reminders(cal,date(2024,12,31),'month'))==1
+    assert any('全天观察低点' in x for x in reminders(cal,date(2024,11,27),'holiday'))
+    # Five-minute lows [10,9,3,8,9] give a confirmed low after minute 24;
+    # entry reference must be minute 25, not the earlier low.
+    idx=pd.date_range('2024-11-27 09:30',periods=30,freq='min',tz=NY)
+    prior=pd.DataFrame({'low':np.repeat([10,9,3,8,9,10],5), 'open':np.repeat([11,10,4,9,10,11],5)},index=idx)
+    cand=confirmed_low_candidate(prior)
+    assert cand==(idx[25],11.,3.)
+    assert confirmed_low_candidate(prior.iloc[:25]) is None
+    assert confirmed_low_candidate(prior.assign(low=3)) is None
+    windows={e['holiday']:e for e in preholiday_windows(cal)}
+    assert windows['thanksgiving']['first_date']==date(2024,11,26)
+    assert windows['thanksgiving']['last_date']==date(2024,11,27)
+    assert windows['christmas']['last_date']==date(2024,12,24)
+    assert windows['new_year']['last_date']==date(2024,12,31)
+    assert 'sep11' not in windows
+    pe,ps,sk=preholiday_backtest(bars,cal)
+    assert len(pe)==3 and sk.empty and pe.up.eq(1).all()
+    tr=pe[pe.holiday=='thanksgiving'].iloc[0]
+    assert abs(tr.return_pct-(5010/5005-1)*100)<1e-10
+    missing=bars.drop(pd.Timestamp('2024-11-26 09:31',tz=NY))
+    pe2,_,sk2=preholiday_backtest(missing,cal)
+    assert len(pe2)==2 and sk2.holiday.tolist()==['thanksgiving']
+    assert any('倒数第二个交易日' in x for x in reminders(cal,date(2024,11,26),'holiday'))
+    assert all('节前效应对照' not in x for x in reminders(cal,date(2024,12,31),'month'))
+    # Observed Monday closure: preceding sessions are Thursday and Friday, not weekends.
+    dates2=[date(2021,12,22),date(2021,12,23),date(2021,12,27),
+            date(2022,6,29),date(2022,6,30),date(2022,7,1),date(2022,7,5)]
+    cal2=pd.DataFrame([dict(date=d,open=pd.Timestamp(f'{d} 09:30',tz=NY),
+                              close=pd.Timestamp(f'{d} 16:00',tz=NY)) for d in dates2])
+    w2={e['holiday']:e for e in preholiday_windows(cal2)}
+    assert w2['independence']['first_date']==date(2022,6,30) and w2['independence']['last_date']==date(2022,7,1)
+    print('PASS: holiday dates, prior session, year boundary, early close, two-session benchmark, missing-bars skip.')
+
+def run_macro_backtest(args):
+    qqq=me.load_bars(args.qqq_bars,args.tz,args.bar_end)
+    cal=me.calendar(qqq,args.calendar)
+    e,sk=macro.macro_backtest(qqq,cal,'QQQ',args.gap_min_pct)
+    v=macro.views_backtest(qqq,cal,'QQQ',args.gap_min_pct)
+    if args.bars:
+        spx=me.load_bars(args.bars,args.tz,args.bar_end)
+        se,ssk=macro.macro_backtest(spx,cal,'SPX',args.gap_min_pct)
+        e=pd.concat([e,se],ignore_index=True); sk=pd.concat([sk,ssk],ignore_index=True)
+        v=pd.concat([v,macro.views_backtest(spx,cal,'SPX',args.gap_min_pct)],ignore_index=True)
+    out=Path(args.out); out.mkdir(parents=True,exist_ok=True)
+    for name,df in [('macro_events',e),('macro_summary',macro.summarize_macro(e)),
+                    ('macro_paired',macro.paired_macro(e)),('macro_skipped',sk),
+                    ('macro_views',v),('macro_views_summary',macro.summarize_views(v)),
+                    ('macro_views_paired',macro.paired_views(v))]:
+        df.to_csv(out/f'{name}.csv',index=False,encoding='utf-8-sig')
+    published.write_csv(out)
+    print(f'Macro windows: {len(e)} (underlying only; not option returns).')
+    if e.empty: raise SystemExit('没有完整宏观事件样本，请检查历史行情和日历。')
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--mode',choices=['self-test','calendar','backtest','macro-backtest','test-notification','published-stats'],default='self-test')
+    p.add_argument('--date',help='仅供历史日期预览，不发送 Discord')
+    p.add_argument('--notify',action='store_true')
+    p.add_argument('--scope',choices=['all','month','holiday','macro-am','macro-pm'],default='all')
+    p.add_argument('--qqq-bars',help='宏观回测的QQQ一分钟行情')
+    p.add_argument('--gap-min-pct',type=float,default=0.,help='宏观回测的最小缺口绝对百分比，默认0')
+    p.add_argument('--spy-bars',help='可选SPY一分钟数据，仅独立节前效应对照')
+    p.add_argument('--bars'); p.add_argument('--calendar'); p.add_argument('--features'); p.add_argument('--tz')
+    p.add_argument('--bar-end',action='store_true'); p.add_argument('--out',default='results')
+    a=p.parse_args()
+    if a.mode=='self-test': self_test(); macro.self_test(); published.self_test(); return
+    if a.mode=='published-stats':
+        published.write_csv(a.out)
+        print(json.dumps(published.ROWS,ensure_ascii=False,indent=2)); return
+    if a.mode=='test-notification': send_discord('SPX 日历策略通知测试｜模拟通知，非交易信号'); print('Test notification sent'); return
+    if a.mode=='backtest':
+        if not a.bars: p.error('--bars required')
+        run_backtest(a); return
+    if a.mode=='macro-backtest':
+        if not a.qqq_bars: p.error('--qqq-bars required')
+        if not np.isfinite(a.gap_min_pct) or a.gap_min_pct<0: p.error('--gap-min-pct must be non-negative and finite')
+        run_macro_backtest(a); return
+    today=date.fromisoformat(a.date) if a.date else pd.Timestamp.now(tz=NY).date()
+    if a.date and a.notify: p.error('历史预览不可发送通知')
+    lines=[]; keys=set()
+    if a.scope in ('all','month','holiday'):
+        cal=exchange_schedule(date(today.year-1,12,1),date(today.year+1,1,31))
+        lines=reminders(cal,today,a.scope)
+        if a.scope in ('all','month') and today in set(cal.date):
+            same=cal[(pd.to_datetime(cal.date).dt.year==today.year)&(pd.to_datetime(cal.date).dt.month==today.month)]
+            if not same.empty and max(same.date)==today: keys.add('MONTH')
+        if a.scope in ('all','holiday'):
+            for e in holiday_events(cal):
+                if today in (e['layout_date'],e['target_date']):
+                    key={'thanksgiving_eve':'thanksgiving','christmas_eve':'christmas','independence_eve':'independence'}.get(e['event'],e['event'])
+                    keys.add(key)
+            for e in preholiday_windows(cal):
+                if today in (e['first_date'],e['last_date']): keys.update(('HOLIDAY',e['holiday']))
+    if a.scope in ('all','macro-am','macro-pm'):
+        if today>macro.COVERAGE_END:
+            print('WARNING: macro calendar expired; update official event dates.')
+        lines+=macro.macro_reminders(today,a.scope)
+        for kind,dates in macro.DATES.items():
+            if today in dates and (a.scope=='all' or (kind=='FOMC')==(a.scope=='macro-pm')):
+                keys.add(kind)
+    if not lines: print(f'{today}: 无日历事件'); return
+    refs=published.notes(keys)
+    if refs: lines+=['📚 第三方历史统计（非本项目回测）']+refs
+    msg='📅 SPX / QQQ 日历策略｜'+str(today)+' 美东\n'+'\n'.join(lines)+'\n仅日历提醒，非买卖信号；没有实时大波动、价格或盈利判断。'
+    print(msg)
+    if a.notify:
+        chunks=[]; current=''
+        for line in msg.splitlines():
+            if len(current)+len(line)+1>1900:
+                chunks.append(current); current=''
+            current+=('\n' if current else '')+line
+        if current: chunks.append(current)
+        for chunk in chunks: send_discord(chunk)
+if __name__=='__main__': main()
