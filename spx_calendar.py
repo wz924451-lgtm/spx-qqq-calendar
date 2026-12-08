@@ -205,12 +205,12 @@ def reminders(cal,today,scope='all'):
         if r.date==today and scope in ('all','month'):
             q=today.month in (3,6,9,12)
             t=pd.Timestamp(r.close)-pd.Timedelta(minutes=30 if q else 10)
-            lines.append(f"{'季末30分钟' if q else '普通月末10分钟'}｜{t:%H:%M} ET｜SPXW 当天到期，上下虚值10点双买观察（尚无实时波动判断）")
+            lines.append(f"{'季末30分钟' if q else '普通月末10分钟'}｜{t:%H:%M} ET｜QQQ 当天到期双买波动观察（不指定行权价，尚无实时波动判断）")
     for e in holiday_events(cal):
         if scope not in ('all','holiday'): continue
         target=e['target_date']
         if e['layout_date']==today:
-            lines.append(f"{LABELS[e['event']]}｜目标交易日 {target}｜今天正常交易时段全天观察低点，不必等尾盘；候选合约为目标日到期 SPXW，方向研究：做多（人工确认，不是自动买入信号）")
+            lines.append(f"{LABELS[e['event']]}｜目标交易日 {target}｜今天正常交易时段全天观察低点，不必等尾盘；候选为目标日到期 QQQ 期权（以实际合约为准），方向研究：做多（人工确认，不是自动买入信号）")
         if target==today:
             lines.append(f"{LABELS[e['event']]}｜目标交易日，{pd.Timestamp(e['target_close']):%H:%M} ET 结束｜不跨目标日持仓")
     if scope in ('all','holiday'):
@@ -351,7 +351,7 @@ def main():
     if a.mode=='published-stats':
         published.write_csv(a.out)
         print(json.dumps(published.ROWS,ensure_ascii=False,indent=2)); return
-    if a.mode=='test-notification': send_discord('SPX 日历策略通知测试｜模拟通知，非交易信号'); print('Test notification sent'); return
+    if a.mode=='test-notification': send_discord('QQQ 日历策略通知测试｜模拟通知，非交易信号'); print('Test notification sent'); return
     if a.mode=='backtest':
         if not a.bars: p.error('--bars required')
         run_backtest(a); return
@@ -378,14 +378,14 @@ def main():
     if a.scope in ('all','macro-am','macro-pm'):
         if today>macro.COVERAGE_END:
             print('WARNING: macro calendar expired; update official event dates.')
-        lines+=macro.macro_reminders(today,a.scope)
+        lines += [line.replace('QQQ主观察，SPX辅助','仅观察QQQ') for line in macro.macro_reminders(today,a.scope)]
         for kind,dates in macro.DATES.items():
             if today in dates and (a.scope=='all' or (kind=='FOMC')==(a.scope=='macro-pm')):
                 keys.add(kind)
     if not lines: print(f'{today}: 无日历事件'); return
     refs=published.notes(keys)
-    if refs: lines+=['📚 第三方历史统计（非本项目回测）']+refs
-    msg='📅 SPX / QQQ 日历策略｜'+str(today)+' 美东\n'+'\n'.join(lines)+'\n仅日历提醒，非买卖信号；没有实时大波动、价格或盈利判断。'
+    if refs: lines+=['📚 第三方历史统计（含其他标的，仅作背景，不是QQQ胜率）']+refs
+    msg='📅 QQQ 日历策略｜'+str(today)+' 美东\n'+'\n'.join(lines)+'\n仅日历提醒，非买卖信号；没有实时大波动、价格或盈利判断。'
     print(msg)
     if a.notify:
         chunks=[]; current=''
