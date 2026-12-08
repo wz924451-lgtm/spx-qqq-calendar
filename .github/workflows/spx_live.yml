@@ -1,0 +1,49 @@
+name: QQQ cloud live research
+'on':
+  schedule:
+    - cron: '1-56/5 9-15 * * 1-5'
+      timezone: 'America/New_York'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [check, self-test, dry-run, scan]
+        default: check
+permissions:
+  contents: read
+concurrency:
+  group: spx-cloud-live
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: State day
+        id: day
+        run: echo "date=$(TZ=America/New_York date +%F)" >> "$GITHUB_OUTPUT"
+      - name: Restore sent event codes
+        uses: actions/cache/restore@v4
+        with:
+          path: .live_state.json
+          key: qqq-live-v17-${{ steps.day.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: qqq-live-v17-${{ steps.day.outputs.date }}-
+      - name: Cloud scan
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          MODE: ${{ inputs.mode || 'scan' }}
+        run: python spx_live.py --mode "$MODE"
+      - name: Save sent codes only
+        if: always() && hashFiles('.live_state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .live_state.json
+          key: qqq-live-v17-${{ steps.day.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
