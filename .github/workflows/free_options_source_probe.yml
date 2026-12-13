@@ -1,0 +1,36 @@
+name: 免费期权数据源可用性检查
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/free_options_source_probe.yml'
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe public dataset paths
+        run: |
+          mkdir -p source_report
+          python - <<'PY'
+          import json, urllib.request, urllib.error
+          from pathlib import Path
+          base='https://huggingface.co/api/datasets/syncster-data/historical-market-data/tree/main/data/options/1m/'
+          result={}
+          for symbol in ['SPX','SPXW','XSP','SPY','QQQ']:
+              try:
+                  with urllib.request.urlopen(base+symbol, timeout=15) as f:
+                      data=json.load(f)
+                  result[symbol]=[{'path':r.get('path'),'size':r.get('size')} for r in data if r.get('type')=='file']
+              except urllib.error.HTTPError as e:result[symbol]={'http_status':e.code}
+              except Exception as e:result[symbol]={'error':type(e).__name__}
+              print(symbol,result[symbol],flush=True)
+          Path('source_report/availability.json').write_text(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: free-options-source-availability
+          path: source_report/
