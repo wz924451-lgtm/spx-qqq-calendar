@@ -1,0 +1,75 @@
+name: SPX月底双买固定成本模拟
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/spx_monthend_simulation.yml'
+permissions:
+  contents: read
+jobs:
+  simulation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas pyarrow 'exchange-calendars>=4.8,<5'
+      - name: Obtain index bars and simulate fixed premiums
+        run: |
+          python - <<'PY'
+          import json,urllib.request,urllib.parse,io, pathlib
+          import pandas as pd
+          import numpy as np
+          import exchange_calendars as xc
+          out=pathlib.Path('simulation');out.mkdir(exist_ok=True)
+          start,end='2024-12-01','2026-11-30'
+          cal=xc.get_calendar('XNYS',start=start,end=end)
+          sched=cal.schedule.loc[start:end]
+          last=sched.groupby(sched.index.tz_localize(None).to_period('M')).tail(1)
+          hf=None
+          try:
+              base='https://huggingface.co/api/datasets/syncster-data/historical-market-data/tree/main/data/indices/1m'
+              with urllib.request.urlopen(base,timeout=30) as f: files=json.load(f)
+              print('Available index files:',[r.get('path') for r in files],flush=True)
+              for r in files:
+                  path=r.get('path','')
+                  if pathlib.PurePosixPath(path).stem.upper() not in ('SPX','GSPC','^GSPC','^SPX','I:SPX','INX'):continue
+                  if r.get('size',0)>200_000_000:continue
+                  url='https://huggingface.co/datasets/syncster-data/historical-market-data/resolve/main/'+urllib.parse.quote(path,safe='/')
+                  with urllib.request.urlopen(url,timeout=90) as f: df=pd.read_parquet(io.BytesIO(f.read()))
+                  df.index=pd.to_datetime(df.pop('ts'),utc=True).dt.tz_convert('America/New_York')
+                  hf=df.sort_index();print('Selected index file:',path,flush=True);break
+          except Exception as e:print('HF source unavailable:',type(e).__name__,flush=True)
+          rows=[]
+          for d,r in last.iterrows():
+              date=str(d.date());cl=pd.Timestamp(r.close).tz_convert('America/New_York');t=cl-pd.Timedelta(minutes=10)
+              idx=pd.date_range(t,cl-pd.Timedelta(minutes=1),freq='min')
+              bars=None;source=None
+              try:
+                  url='https://raw.githubusercontent.com/Alexduanran/spx-0dte-archive/main/spx-1m/'+date+'.csv'
+                  with urllib.request.urlopen(url,timeout=10) as f: a=pd.read_csv(f)
+                  a.index=pd.to_datetime(date+' '+a.time).dt.tz_localize('America/New_York')
+                  if idx.isin(a.index).all() and not a.index.has_duplicates:bars=a.loc[idx];source='GitHub GSPC archive'
+              except Exception:pass
+              if bars is None and hf is not None and not hf.index.has_duplicates and idx.isin(hf.index).all():
+                  bars=hf.loc[idx];source='HF index minute archive'
+              if bars is None:
+                  rows.append(dict(date=date,status='missing_index_minutes'));continue
+              spot=float(bars.open.iloc[0]);closing=float(bars.close.iloc[-1]);atm=5*np.floor(spot/5+.5)
+              for wing in [0,5,10]:
+                  payoff=max(abs(closing-atm)-wing,0)
+                  for premium in [2,4,6]:
+                      rows.append(dict(date=date,status='modeled',source=source,entry_spx=spot,close_proxy=closing,atm=atm,wing=wing,premium=premium,payout=payoff,pnl_usd=100*(payoff-premium)))
+          df=pd.DataFrame(rows);df.to_csv(out/'monthly.csv',index=False)
+          ok=df[df.status=='modeled']
+          if len(ok):
+              s=ok.groupby(['wing','premium']).pnl_usd.agg(samples='size',total='sum',average='mean',wins=lambda x:int((x>0).sum())).reset_index()
+              s.to_csv(out/'summary.csv',index=False);print(s.to_string(index=False))
+          print('Coverage:',ok.date.nunique(),'/24; index close proxy only, assumed fixed costs, not real option prices or fills.')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spx-monthend-fixed-premium-simulation
+          path: simulation/
