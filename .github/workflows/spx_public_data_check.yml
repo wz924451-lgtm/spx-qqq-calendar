@@ -1,0 +1,73 @@
+name: 免费SPX期权历史数据下载检查
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/spx_public_data_check.yml'
+permissions:
+  contents: read
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas pyarrow 'exchange-calendars>=4.8,<5'
+      - name: Download public archive without credentials
+        run: |
+          curl --fail --show-error --location --max-time 1800 --connect-timeout 20 --max-filesize 4294967296 --output /tmp/spx_data.tar.gz http://45.55.51.49/data/gex-spx-0dte-trades.tar.gz
+          ls -lh /tmp/spx_data.tar.gz
+      - name: Inspect month-end files safely
+        run: |
+          python - <<'PY'
+          import tarfile, re, pathlib, shutil
+          import pandas as pd
+          import pyarrow.parquet as pq
+          import exchange_calendars as xc
+          out=pathlib.Path('download_report');out.mkdir(exist_ok=True)
+          temp=pathlib.Path('/tmp/spx_monthends');temp.mkdir(exist_ok=True)
+          start,end='2024-12-01','2026-11-30'
+          cal=xc.get_calendar('XNYS',start=start,end=end)
+          sched=cal.schedule.loc[start:end].copy()
+          dates=sched.index.tz_localize(None)
+          targets={str(d.date()):pd.Timestamp(r.close)-pd.Timedelta(minutes=10) for d,r in sched.groupby(dates.to_period('M')).tail(1).iterrows()}
+          seen=set(); rows=[]
+          with tarfile.open('/tmp/spx_data.tar.gz','r|gz') as a:
+              for m in a:
+                  if not m.isfile():
+                      continue
+                  name=pathlib.PurePosixPath(m.name).name
+                  match=re.fullmatch(r'trades_(\d{4}-\d{2}-\d{2})\.parquet',name)
+                  if not match or match[1] not in targets:
+                      continue
+                  d=match[1]
+                  if d in seen or not 0<m.size<150_000_000:
+                      raise ValueError('Unexpected file size or duplicate date')
+                  seen.add(d)
+                  path=temp/name
+                  with a.extractfile(m) as src,path.open('wb') as dst:
+                      shutil.copyfileobj(src,dst)
+                  data=pq.read_table(path,columns=['ticker','sip_timestamp','price','strike','opt_type','bid','ask']).to_pandas()
+                  ts=pd.to_datetime(data.sip_timestamp,unit='ns',utc=True)
+                  t=targets[d]
+                  q=data.loc[(ts<=t)&(ts>=t-pd.Timedelta(minutes=1))]
+                  bid=pd.to_numeric(q.bid,errors='coerce');ask=pd.to_numeric(q.ask,errors='coerce')
+                  q=q.loc[(bid>=0)&(ask>0)&(ask>=bid)&q.ticker.astype(str).str.match(r'^(O:)?SPXW'+d[2:4]+d[5:7]+d[8:10])]
+                  rows.append(dict(date=d,total_rows=len(data),valid_near_entry=len(q),unique_contracts=q.ticker.nunique(),status='quotes_present' if len(q) else 'no_quotes_near_entry'))
+                  print(rows[-1],flush=True)
+          rows.extend(dict(date=d,status='missing_date') for d in targets if d not in seen)
+          report=pd.DataFrame(rows).sort_values('date')
+          report.to_csv(out/'coverage.csv',index=False)
+          print(report.to_string(index=False))
+          print('Raw market data not redistributed; coverage report only.')
+          if not seen:raise RuntimeError('No target month-end data found')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spx-public-data-coverage
+          path: download_report/
+          if-no-files-found: warn
+          retention-days: 30
