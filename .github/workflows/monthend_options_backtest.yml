@@ -1,0 +1,32 @@
+name: SPX月底双买两年回测
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/monthend_options_backtest.yml'
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Run tests and backtest calendar or local data
+        run: |
+          if [ -f spxw_monthend_quotes.csv ]; then
+            python backtest_monthend_options.py --quotes spxw_monthend_quotes.csv
+          else
+            python backtest_monthend_options.py
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spx-monthend-backtest
+          path: monthend_results/
+          if-no-files-found: warn
+          retention-days: 30
