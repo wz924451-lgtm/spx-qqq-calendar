@@ -12,10 +12,12 @@ name: SPX calendar research
     # Premarket snapshot at 09:25; late jobs after 09:30 do not notify.
     - cron: '25 9 * * 1-5'
       timezone: 'America/New_York'
-    # 5 / 15 / 45-minute completed opening snapshots; ET handles DST.
+    # 5 / 15 / 30 / 45-minute completed opening snapshots; ET handles DST.
     - cron: '37 9 * * 1-5'
       timezone: 'America/New_York'
     - cron: '47 9 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '2 10 * * 1-5'
       timezone: 'America/New_York'
     - cron: '17 10 * * 1-5'
       timezone: 'America/New_York'
@@ -38,7 +40,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   calendar:
-    if: github.event.schedule != '25 9 * * 1-5' && github.event.schedule != '37 9 * * 1-5' && github.event.schedule != '47 9 * * 1-5' && github.event.schedule != '17 10 * * 1-5' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'gap-preview' && inputs.mode != 'gap-premarket-preview')
+    if: github.event.schedule != '25 9 * * 1-5' && github.event.schedule != '37 9 * * 1-5' && github.event.schedule != '47 9 * * 1-5' && github.event.schedule != '2 10 * * 1-5' && github.event.schedule != '17 10 * * 1-5' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'gap-preview' && inputs.mode != 'gap-premarket-preview')
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -109,7 +111,7 @@ jobs:
 
 
   gap-watch:
-    if: github.event.schedule == '25 9 * * 1-5' || github.event.schedule == '37 9 * * 1-5' || github.event.schedule == '47 9 * * 1-5' || github.event.schedule == '17 10 * * 1-5' || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'self-test' || inputs.mode == 'gap-preview' || inputs.mode == 'gap-premarket-preview'))
+    if: github.event.schedule == '25 9 * * 1-5' || github.event.schedule == '37 9 * * 1-5' || github.event.schedule == '47 9 * * 1-5' || github.event.schedule == '2 10 * * 1-5' || github.event.schedule == '17 10 * * 1-5' || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'self-test' || inputs.mode == 'gap-preview' || inputs.mode == 'gap-premarket-preview'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -137,7 +139,9 @@ jobs:
             '25 9 * * 1-5') stage=0 ;;
             '37 9 * * 1-5') stage=5 ;;
             '47 9 * * 1-5') stage=15 ;;
+            '2 10 * * 1-5') stage=30 ;;
             '17 10 * * 1-5') stage=45 ;;
             *) exit 0 ;;
           esac
           python qqq_gap_watch.py --stage "$stage" --notify
+
