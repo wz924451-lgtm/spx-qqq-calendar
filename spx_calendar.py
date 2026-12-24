@@ -217,13 +217,21 @@ def reminders(cal,today,scope='all'):
             close=pd.Timestamp(r.close)
             entry=close-pd.Timedelta(minutes=22)
             exit_start=close-pd.Timedelta(minutes=5)
-            cn=entry.tz_convert('Asia/Shanghai')
-            end_cn=exit_start.tz_convert('Asia/Shanghai')
+            cancel=close-pd.Timedelta(minutes=2)
+            last=close-pd.Timedelta(minutes=1)
+            def clocks(at):
+                return f"{at:%H:%M}（北京 {at.tz_convert('Asia/Shanghai'):%m/%d %H:%M}）"
             lines[-1]+=(
-                f"\n\n**MU 月末模拟｜{entry:%H:%M} 美东入场**（北京 {cn:%m/%d %H:%M}）"
-                f"\n{exit_start:%H:%M} 美东起平仓（北京 {end_cn:%m/%d %H:%M}），不持有至到期。"
-                "\n仅限当日到期，Call、Put 各虚值 $10，每组总成本 ≤ $200。"
-                "\n请核对到期日和报价，未确认、无当日合约或超预算均跳过。不自动下单。"
+                f"\n\n**MU 月末模拟｜美东 {close:%H:%M} 收盘**"
+                "\n仅当日到期，每组 1 Call + 1 Put，合计限价 ≤ $200（组合报价 ≤ $2.00）。"
+                "\n手动核对到期日和两腿报价。无当日合约、超限或无法确认就跳过。"
+                f"\n\n🟣 **A｜{clocks(entry)}** 两侧各虚值 $10。"
+                f"\n{exit_start:%H:%M} 起平仓，不持有至到期。"
+                f"\n\n🔵 **B｜{clocks(exit_start)}** 同行权价平值双买。"
+                f"\n{clocks(cancel)} 撤销未成交部分，不追价。"
+                f"\n{clocks(last)} 开始平仓，确认成交，临近收盘可能无法平仓。"
+                "\n对照测试｜B 时段可手动记录两侧各虚值 $5 的报价，沿用相同限价和时间，不额外开仓。"
+                "\n两方案独立模拟，不自动下单。"
             )
     for e in holiday_events(cal):
         if scope not in ('all','holiday'): continue
@@ -465,6 +473,8 @@ def self_test():
     assert all(t in winter for t in ('15:38','01/01 04:38','15:55','04:55','$200'))
     early=reminders(cal,date(2024,11,29),'month')[0]
     assert '12:38' in early and '12:55' in early and '12:50' in early
+    assert all(v in early for v in ('12:58','12:59','平值','虚值 $5'))
+    assert all(v in winter for v in ('15:58','15:59','虚值 $10','≤ $2.00','不追价'))
     assert any('全天观察低点' in x for x in reminders(cal,date(2024,11,27),'holiday'))
     # Five-minute lows [10,9,3,8,9] give a confirmed low after minute 24;
     # entry reference must be minute 25, not the earlier low.
@@ -639,6 +649,7 @@ def main():
     if lines[0].startswith('**🚨'):
         prefix=lines.pop(0)+'\n'
     label='QQQ + SPX + MU' if 'MONTH' in keys else 'QQQ'
+    if a.scope=='month': label='月末开盘提醒｜SPX · QQQ · MU'
     msg=prefix+f'📅 **{label}｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
     print(msg)
     if refs:
