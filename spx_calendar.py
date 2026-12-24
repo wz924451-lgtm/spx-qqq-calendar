@@ -233,6 +233,11 @@ def session_notice(cal, today, scope):
                 noon=close.replace(hour=12,minute=0)
                 lines.append(f"**{PREHOLIDAY_LABELS[e['holiday']]}前最后交易日｜QQQ 做多计划**\n⏰ {clocks(noon)}")
     if scope=='noon' and not lines: return []
+    if lines or (scope in ('holiday','all') and any(
+            today==e['first_date'] for e in preholiday_windows(cal))):
+        lines.append("📚 **公开策略参考（与 QQQ 午盘计划分开）**\n"
+                     "QuantConnect｜未来两个自然日内有假日就持有 SPY，其余时间空仓。\n"
+                     "StockCharts｜短线示例为节前买股，节后首个交易日开盘卖出。")
     if close.hour<16 or lines:
         label='🚨 今日半日市' if close.hour<16 else '今日正股'
         lines.insert(0,f"**{label}｜{clocks(close)}收盘**")
@@ -285,6 +290,10 @@ def self_test():
     assert not session_notice(cal,date(2024,12,23),'noon')
     alert=session_notice(cal,date(2024,12,24),'noon')
     assert '半日市' in alert[0] and '12/25 02:00' in alert[0] and '12:00' in alert[1]
+    for scope in ('holiday','noon'):
+        preview='\n'.join(session_notice(cal,date(2024,12,24),scope))
+        assert preview.count('QuantConnect')==preview.count('StockCharts')==1
+        assert preview.index('12:00') < preview.index('QuantConnect')
     ev={r['event']:r for r in holiday_events(cal)}
     assert ev['black_friday']['layout_date']==date(2024,11,27)
     assert ev['thanksgiving_eve']['layout_date']==date(2024,11,26)
