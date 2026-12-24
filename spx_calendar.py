@@ -203,6 +203,38 @@ def holiday_backtest(bars,cal):
 LABELS={'sep11':'9·11纪念日','thanksgiving_eve':'感恩节前','black_friday':'黑色星期五',
         'christmas_eve':'圣诞节前','post_christmas':'圣诞节后','independence_eve':'独立日前','new_year_first':'新年首个交易日'}
 
+# Historical calendar-date gap study: raw regular-session open versus previous close.
+# Exact calendar dates, not rolled; 2024–2026 sample, not a trading signal.
+GAP_WATCH = {
+    (4, 2): (
+        'QQQ / IWM 连续三年低开超过1%',
+        'QQQ：2024 -1.09%，2025 -1.39%，2026 -1.77%',
+        'IWM：2024 -1.23%，2025 -1.37%，2026 -1.85%',
+    ),
+    (7, 31): (
+        'QQQ 连续三年高开超过1%',
+        'QQQ：2024 +2.26%，2025 +1.15%，2026 +1.25%',
+        '另外，2022–2026年7月最后交易日5/5高开，其中3/5超过1%。',
+    ),
+}
+
+def gap_date_reminders(cal, today):
+    """One notice on the preceding actual exchange session; never roll the target."""
+    days=sorted(set(cal.date))
+    if today not in days:
+        return []
+    lines=[]
+    for (month,day),details in GAP_WATCH.items():
+        target=date(today.year,month,day)
+        previous=[d for d in days if d<target]
+        if not previous or today!=previous[-1]:
+            continue
+        status='目标日正常开市，请届时核对实际跳空方向及幅度。' if target in days else '目标日休市，仅回顾历史，不顺延、不作为交易信号。'
+        lines.append(f"**ETF 跳空观察｜{target:%m/%d} 前一交易日提醒**\n"
+                     +'\n'.join(details)+f"\n{target} {status}\n"
+                     "跳空=当日开盘价/上一实际交易日收盘价−1。历史样本仅三年，非期权收益或买卖指令。")
+    return lines
+
 def reminders(cal,today,scope='all'):
     cal=cal.sort_values('date')
     if today not in set(cal.date): return []
@@ -430,6 +462,12 @@ def self_test():
     import spx_month_chart
     spx_month_chart.test(exchange_schedule(date(2026,1,1),date(2026,12,31)))
     spx_month_chart.test_watch(exchange_schedule(date(2025,12,1),date(2027,12,31)))
+    gap_cal=exchange_schedule(date(2024,1,1),date(2028,1,31))
+    assert '连续三年低开' in gap_date_reminders(gap_cal,date(2027,4,1))[0]
+    assert not gap_date_reminders(gap_cal,date(2027,4,2))
+    assert '连续三年高开' in gap_date_reminders(gap_cal,date(2026,7,30))[0]
+    assert '休市' in gap_date_reminders(gap_cal,date(2027,7,30))[0]
+    assert not gap_date_reminders(gap_cal,date(2026,7,31))
     me.self_test()
     sessions=exchange_schedule(date(2025,12,1),date(2028,1,31))
     windows=season_windows(sessions)
@@ -608,10 +646,13 @@ def main():
                     send_discord(msg)
         if a.scope!='all' or not lines: return
     watches=[]
+    gap_notices=[]
     if a.scope in ('month','all'):
         import spx_month_chart
         watches=spx_month_chart.watch_due(cal,today)
         lines.extend(w[2] for w in watches)
+        gap_notices=gap_date_reminders(cal,today)
+        lines.extend(gap_notices)
     if not lines: print(f'{today}: 无日历事件'); return
     lines=notice+lines
     pictures=[]
@@ -666,6 +707,8 @@ def main():
         prefix=lines.pop(0)+'\n'
     label='QQQ + SPX + MU' if 'MONTH' in keys else 'QQQ'
     if a.scope=='month': label='月末开盘提醒｜SPX · QQQ · MU' if 'MONTH' in keys else 'SPX 尾盘观察'
+    if a.scope=='month' and gap_notices and 'MONTH' not in keys:
+        label='SPX / ETF 日历观察' if watches else 'ETF 跳空日期观察'
     msg=prefix+f'📅 **{label}｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
     print(msg)
     if refs:
