@@ -534,6 +534,12 @@ def main():
     notice=[]
     if a.scope in ('all','month','holiday','noon'):
         cal=exchange_schedule(date(today.year-1,12,1),date(today.year+1,1,31))
+        if a.scope=='month' and not a.date:
+            try:
+                import mu_month
+                mu_month.refresh(cal,today)
+            except Exception as exc:
+                print('MU refresh unavailable:',type(exc).__name__)
         notice=session_notice(cal,today,a.scope)
         lines=reminders(cal,today,a.scope) if a.scope!='noon' else []
         if a.scope in ('holiday','noon','all'):
@@ -594,6 +600,7 @@ def main():
                 print('Daily charts failed:',type(err).__name__)
                 lines.append('部分日 K 图暂不可用，保留文字提醒。')
     if 'MONTH' in keys:
+        lines.append('📊 MU 过去11个月末｜5分钟取样，右图为尾盘相对收盘前30分钟的涨跌幅，标题列出末30、10、5分钟每股美元涨跌。')
         lines.append('📊 SPX 过去11个月末｜左图为全天相对开盘涨跌幅，右图为最后30分钟点数变化。金色虚线标记收盘前10分钟，蓝色虚线标记收盘前5分钟（正常交易日15:55）。')
         if a.notify:
             try:
@@ -603,12 +610,20 @@ def main():
                 if missing: lines.append('SPX 行情不全，未绘制 '+', '.join(missing))
             except Exception as exc:
                 print('SPX chart unavailable:',type(exc).__name__)
-                lines.append('SPX 图片暂不可用，仅保留日历提醒。')
+                lines.append('SPX 图片暂不可用。')
+            try:
+                import mu_month
+                png,missing=mu_month.render(cal,today)
+                pictures.append((f'MU_month_end_{today}.png',png))
+                if missing: lines.append('MU 行情不全，未绘制 '+', '.join(missing))
+            except Exception as exc:
+                print('MU chart unavailable:',type(exc).__name__)
+                lines.append('MU 图片暂不可用。')
     refs=published.notes(keys)
     prefix=''
     if lines[0].startswith('**🚨'):
         prefix=lines.pop(0)+'\n'
-    label='QQQ + SPX' if 'MONTH' in keys else 'QQQ'
+    label='QQQ + SPX + MU' if 'MONTH' in keys else 'QQQ'
     msg=prefix+f'📅 **{label}｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
     print(msg)
     if refs:
@@ -626,5 +641,6 @@ def main():
                 deliver_files(chunk,pictures,os.environ['DISCORD_WEBHOOK'],send_discord)
             else: send_discord(chunk)
 if __name__=='__main__': main()
+
 
 
