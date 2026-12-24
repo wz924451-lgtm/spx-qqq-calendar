@@ -205,19 +205,19 @@ def reminders(cal,today,scope='all'):
         if r.date==today and scope in ('all','month'):
             q=today.month in (3,6,9,12)
             t=pd.Timestamp(r.close)-pd.Timedelta(minutes=30 if q else 10)
-            lines.append(f"{'季末30分钟' if q else '普通月末10分钟'}｜{t:%H:%M} ET｜QQQ 当天到期双买波动观察（不指定行权价，尚无实时波动判断）")
+            lines.append(f"{'季末30分钟' if q else '普通月末10分钟'}｜{t:%H:%M} ET｜观察当日到期双买")
     for e in holiday_events(cal):
         if scope not in ('all','holiday'): continue
         target=e['target_date']
         if e['layout_date']==today:
-            lines.append(f"{LABELS[e['event']]}｜目标交易日 {target}｜今天正常交易时段全天观察低点，不必等尾盘；候选为目标日到期 QQQ 期权（以实际合约为准），方向研究：做多（人工确认，不是自动买入信号）")
+            lines.append(f"{LABELS[e['event']]}｜**偏多观察**\n正常交易时段全天观察低点，不必等尾盘\n目标日 {target:%m/%d} {pd.Timestamp(e['target_close']):%H:%M} 收盘\n候选期权 {target:%m/%d} 到期（以实际合约为准）")
         if target==today:
-            lines.append(f"{LABELS[e['event']]}｜目标交易日，{pd.Timestamp(e['target_close']):%H:%M} ET 结束｜不跨目标日持仓")
+            lines.append(f"{LABELS[e['event']]}｜**今日为目标日**\n{pd.Timestamp(e['target_close']):%H:%M} 收盘，本次观察结束，不跨日持仓")
     if scope in ('all','holiday'):
         for e in preholiday_windows(cal):
             if today in (e['first_date'],e['last_date']):
                 stage='倒数第二个交易日' if today==e['first_date'] else '最后一个交易日'
-                lines.append(f"节前效应对照｜{PREHOLIDAY_LABELS[e['holiday']]}｜{stage}｜两日窗口 {e['first_date']} 至 {e['last_date']}｜研究方向：做多标的（仅日历观察，不新增交易指令）")
+                lines.append(f"节前对照｜{PREHOLIDAY_LABELS[e['holiday']]} {e['first_date']:%m/%d}–{e['last_date']:%m/%d}（{stage}）｜偏多")
     return lines
 
 def send_discord(message):
@@ -384,9 +384,10 @@ def main():
                 keys.add(kind)
     if not lines: print(f'{today}: 无日历事件'); return
     refs=published.notes(keys)
-    if refs: lines+=['📚 第三方历史统计（含其他标的，仅作背景，不是QQQ胜率）']+refs
-    msg='📅 QQQ 日历策略｜'+str(today)+' 美东\n'+'\n'.join(lines)+'\n仅日历提醒，非买卖信号；没有实时大波动、价格或盈利判断。'
+    msg=f'📅 **QQQ｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
     print(msg)
+    if refs:
+        print('第三方统计（非QQQ胜率）', *refs, sep='\n')
     if a.notify:
         chunks=[]; current=''
         for line in msg.splitlines():
