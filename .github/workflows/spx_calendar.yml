@@ -9,8 +9,6 @@ name: SPX calendar research
       timezone: 'America/New_York'
     - cron: '0 11 * * 1-5'
       timezone: 'America/New_York'
-    - cron: '17 11 * * 1-5'
-      timezone: 'America/New_York'
   workflow_dispatch:
     inputs:
       mode:
@@ -38,7 +36,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python spx_calendar.py --mode self-test
       - name: Holiday and SPX month-end charts
-        if: github.event.schedule == '30 9 * * 1-5' || github.event.schedule == '0 11 * * 1-5' || github.event.schedule == '17 11 * * 1-5'
+        if: github.event.schedule == '30 9 * * 1-5' || github.event.schedule == '0 11 * * 1-5'
         continue-on-error: true
         run: |
           pip install 'matplotlib>=3.8,<4'
@@ -58,7 +56,7 @@ jobs:
           key: qqq-event-v1-${{ github.run_id }}
           restore-keys: qqq-event-v1-
       - uses: actions/cache@v4
-        if: github.event.schedule == '17 11 * * 1-5'
+        if: github.event.schedule == '30 9 * * 1-5'
         continue-on-error: true
         with:
           path: .mu-cache/months.json
@@ -73,17 +71,24 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ "$EVENT_NAME" = schedule ]; then
-            scope=month
-            if [ "$SCHEDULE" = "0 11 * * 1-5" ]; then scope=noon; fi
-            if [ "$SCHEDULE" = "30 9 * * 1-5" ]; then scope=holiday; fi
-            if [ "$SCHEDULE" = "17 7 * * 1-5" ]; then scope=macro-am; fi
-            if [ "$SCHEDULE" = "17 13 * * 1-5" ]; then scope=macro-pm; fi
+            case "$SCHEDULE" in
+              '30 9 * * 1-5') scopes=(month holiday) ;;
+              '0 11 * * 1-5') scopes=(noon) ;;
+              '17 7 * * 1-5') scopes=(macro-am) ;;
+              '17 13 * * 1-5') scopes=(macro-pm) ;;
+              *) exit 0 ;;
+            esac
+            flags=()
             if [ -n "$DISCORD_WEBHOOK" ]; then
-              python spx_calendar.py --mode calendar --scope "$scope" --notify
+              flags=(--notify)
             else
-              python spx_calendar.py --mode calendar --scope "$scope"
               echo 'Discord not configured; calendar preview only'
             fi
+            status=0
+            for scope in "${scopes[@]}"; do
+              python spx_calendar.py --mode calendar --scope "$scope" "${flags[@]}" || status=1
+            done
+            exit "$status"
           else
             python spx_calendar.py --mode "$RUN_MODE"
           fi
