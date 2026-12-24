@@ -390,6 +390,8 @@ def run_backtest(args):
 
 def self_test():
     import qqq_events as charts
+    import holiday_qqq as holidays
+    holidays.test(sorted(exchange_schedule(date(2022,1,1),date(2027,1,31)).date))
     charts.test(exchange_schedule(date(2026,1,1),date(2027,2,1)))
     me.self_test()
     sessions=exchange_schedule(date(2025,12,1),date(2028,1,31))
@@ -511,12 +513,17 @@ def main():
     today=date.fromisoformat(a.date) if a.date else pd.Timestamp.now(tz=NY).date()
     if a.date and a.notify: p.error('历史预览不可发送通知')
     lines=[]; keys=set()
+    daily_events=[]
     notice=[]
     if a.scope in ('all','month','holiday','noon'):
         cal=exchange_schedule(date(today.year-1,12,1),date(today.year+1,1,31))
         notice=session_notice(cal,today,a.scope)
         lines=reminders(cal,today,a.scope) if a.scope!='noon' else []
         if a.scope in ('holiday','noon','all'):
+            import holiday_qqq as holidays
+            daily_events=holidays.events(today,a.scope,cal,season_windows(cal),preholiday_windows(cal))
+            if ('sep11',today.year) in daily_events and date(today.year,9,11) not in set(cal.date):
+                lines.append('9·11 前一交易日提醒｜今年 9 月 11 日休市，仅看历史走势。')
             lines=notice+season_lines(cal,today,a.scope)+lines
             notice=[]
         if a.scope in ('all','month') and today in set(cal.date):
@@ -547,6 +554,20 @@ def main():
         if a.scope!='all' or not lines: return
     if not lines: print(f'{today}: 无日历事件'); return
     lines=notice+lines
+    pictures=[]
+    if daily_events:
+        lines.append('📊 QQQ 近 5 年日 K｜金色标记事件日，前后各 3 个交易日。休市留空。')
+        if a.notify:
+            try:
+                daily_prices=holidays.fetch()
+                trading_days=sorted(exchange_schedule(date(today.year-7,1,1),date(today.year+1,1,31)).date)
+                for k,y in daily_events:
+                    png,missing=holidays.draw(k,y,trading_days,daily_prices)
+                    pictures.append((f'QQQ_{k}_{y}.png',png))
+                    if missing: lines.append('行情缺失 '+', '.join(missing))
+            except Exception as err:
+                print('Daily charts failed:',type(err).__name__)
+                lines.append('部分日 K 图暂不可用，保留文字提醒。')
     refs=published.notes(keys)
     prefix=''
     if lines[0].startswith('**🚨'):
@@ -562,6 +583,10 @@ def main():
                 chunks.append(current); current=''
             current+=('\n' if current else '')+line
         if current: chunks.append(current)
-        for chunk in chunks: send_discord(chunk)
+        for i,chunk in enumerate(chunks):
+            if i==0 and pictures:
+                from qqq_events import deliver_files
+                deliver_files(chunk,pictures,os.environ['DISCORD_WEBHOOK'],send_discord)
+            else: send_discord(chunk)
 if __name__=='__main__': main()
 
