@@ -87,13 +87,18 @@ def draw(rows,today,symbol="SPX"):
             ax.spines[:].set_visible(False)
             ax.tick_params(length=0,labelsize=9,colors=muted)
             ax.yaxis.set_major_locator(plt.MaxNLocator(3))
-            ticks=[0,n//2,n] if ax==left else [0,10,20,25,30]
+            ticks=[0,n//2,n] if ax==left else [0,8 if mu else 10,20,25,30]
             ax.set_xticks(ticks,[(close-pd.Timedelta(minutes=n-t)).strftime('%H:%M') for t in ticks])
         left.set_title(f'{full[-1]:+.2f}%',loc='right',fontsize=12,color='#007e70' if full[-1]>=0 else '#c6394c')
         for i,loc in [(30,'left'),(10,'center'),(5,'right')]:
             delta=p['usd'][(30,10,5).index(i)] if mu else p[-1]-p[-i-1]
             label=('末' if zh else '')+str(i)+('分' if zh else 'm')
             right.set_title(f'{label}  {delta:+.2f}',loc=loc,fontsize=10,color='#007e70' if delta>=0 else '#c6394c')
+        if mu:
+            right.axvline(8,ls='--',color='#803abe',lw=1.5)
+            marker=right.get_xticklabels()[1]
+            marker.set_color('#803abe')
+            marker.set_weight('bold')
         blue='#2855c9'
         right.axvline(25,ls='--',color=blue,lw=1.4)
         right.scatter(25,tail[25//step],s=22,color=blue,zorder=5)
@@ -104,7 +109,7 @@ def draw(rows,today,symbol="SPX"):
         right.scatter(20,tail[20//step],s=15,color=gold,zorder=5)
     foot='美东时间  ·  每分钟取值，终点为指数日收盘  ·  各行独立刻度  ·  金线为收盘前 10 分钟，蓝线为收盘前 5 分钟' if zh else 'ET  /  1 minute  /  final point = daily close  /  independent scales  /  gold = last 10 min, blue = last 5 min'
     if mu:
-        foot='美东时间  ·  5 分钟取样  ·  尾盘相对收盘前 30 分钟  ·  金线末 10 分钟，蓝线末 5 分钟' if zh else 'ET / 5 min / tail relative to 30 min before close / gold: 10 min, blue: 5 min'
+        foot='美东 5 分钟采样  ·  紫线仅标模拟入场时间  ·  金线末 10 分钟，蓝线末 5 分钟' if zh else 'ET / 5 min / purple: entry time only / gold: 10 min, blue: 5 min'
         if any(str(d)=='2026-02-27' for d,_,_ in rows):
             foot+=('  ·  2月末 15:30 取 15:28 分钟线收盘' if zh else ' / Feb 2026: 15:28 bar at 15:30')
     fig.text(.034,.015,foot,color=muted,fontsize=10 if mu else 11)
