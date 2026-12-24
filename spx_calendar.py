@@ -213,7 +213,18 @@ def reminders(cal,today,scope='all'):
         if r.date==today and scope in ('all','month'):
             q=today.month in (3,6,9,12)
             t=pd.Timestamp(r.close)-pd.Timedelta(minutes=30 if q else 10)
-            lines.append(f"{'季末30分钟' if q else '普通月末10分钟'}｜{t:%H:%M} ET｜观察当日到期双买")
+            lines.append(f"SPX / QQQ｜{'季末30分钟' if q else '普通月末10分钟'}｜{t:%H:%M} ET｜观察当日到期双买")
+            close=pd.Timestamp(r.close)
+            entry=close-pd.Timedelta(minutes=22)
+            exit_start=close-pd.Timedelta(minutes=5)
+            cn=entry.tz_convert('Asia/Shanghai')
+            end_cn=exit_start.tz_convert('Asia/Shanghai')
+            lines[-1]+=(
+                f"\n\n**MU 月末模拟｜{entry:%H:%M} 美东入场**（北京 {cn:%m/%d %H:%M}）"
+                f"\n{exit_start:%H:%M} 美东起平仓（北京 {end_cn:%m/%d %H:%M}），不持有至到期。"
+                "\n仅限当日到期，Call、Put 各虚值 $10，每组总成本 ≤ $200。"
+                "\n请核对到期日和报价，未确认、无当日合约或超预算均跳过。不自动下单。"
+            )
     for e in holiday_events(cal):
         if scope not in ('all','holiday'): continue
         target=e['target_date']
@@ -450,6 +461,10 @@ def self_test():
     assert reminders(cal,date(2024,12,25))==[]
     assert all('季末' not in x for x in reminders(cal,date(2024,12,31),'holiday'))
     assert len(reminders(cal,date(2024,12,31),'month'))==1
+    winter=reminders(cal,date(2024,12,31),'month')[0]
+    assert all(t in winter for t in ('15:38','01/01 04:38','15:55','04:55','$200'))
+    early=reminders(cal,date(2024,11,29),'month')[0]
+    assert '12:38' in early and '12:55' in early and '12:50' in early
     assert any('全天观察低点' in x for x in reminders(cal,date(2024,11,27),'holiday'))
     # Five-minute lows [10,9,3,8,9] give a confirmed low after minute 24;
     # entry reference must be minute 25, not the earlier low.
@@ -600,7 +615,7 @@ def main():
                 print('Daily charts failed:',type(err).__name__)
                 lines.append('部分日 K 图暂不可用，保留文字提醒。')
     if 'MONTH' in keys:
-        lines.append('📊 MU 过去11个月末｜5分钟取样，右图为尾盘相对收盘前30分钟的涨跌幅，标题列出末30、10、5分钟每股美元涨跌。')
+        lines.append('📊 MU 过去11个月末｜紫线仅标模拟入场时间，5分钟取样，右图为尾盘相对收盘前30分钟的涨跌幅，标题列出末30、10、5分钟每股美元涨跌。')
         lines.append('📊 SPX 过去11个月末｜左图为全天相对开盘涨跌幅，右图为最后30分钟点数变化。金色虚线标记收盘前10分钟，蓝色虚线标记收盘前5分钟（正常交易日15:55）。')
         if a.notify:
             try:
