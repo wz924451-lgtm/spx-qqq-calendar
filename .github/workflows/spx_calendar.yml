@@ -57,6 +57,13 @@ jobs:
           path: .qqq-cache/returns.json
           key: qqq-event-v1-${{ github.run_id }}
           restore-keys: qqq-event-v1-
+      - uses: actions/cache@v4
+        if: github.event.schedule == '17 11 * * 1-5'
+        continue-on-error: true
+        with:
+          path: .mu-cache/months.json
+          key: mu-month-v1-${{ github.run_id }}
+          restore-keys: mu-month-v1-
       - name: Calendar or notification
         if: github.event_name == 'schedule' || inputs.mode != 'self-test'
         env:
@@ -80,3 +87,4 @@ jobs:
           else
             python spx_calendar.py --mode "$RUN_MODE"
           fi
+
