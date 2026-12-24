@@ -13,6 +13,7 @@ import pandas as pd
 import month_end as me
 import macro_events as macro
 import published_stats as published
+import holiday_qqq as hq
 
 NY=me.NY
 
@@ -67,8 +68,10 @@ def holiday_events(cal):
 # Adaptation: use two actual exchange sessions, not a two-calendar-day lookahead.
 PREHOLIDAY_LABELS={'new_year':'元旦','independence':'独立日','thanksgiving':'感恩节','christmas':'圣诞节'}
 
+PREHOLIDAY_LABELS.update(hq.EXTRA)
+
 def preholiday_windows(cal):
-    """Two actual sessions before each of the four covered exchange holidays.
+    """Two actual sessions before each of the ten covered exchange holidays.
     Require surrounding calendar coverage; do not infer closure from missing bars.
     """
     cal=cal.sort_values('date').reset_index(drop=True)
@@ -80,11 +83,13 @@ def preholiday_windows(cal):
                  'independence':observed(date(year,7,4)),
                  'thanksgiving':thanksgiving(year),
                  'christmas':observed(date(year,12,25))}
+        anchors.update(hq.closures(year))
         for holiday,anchor in anchors.items():
             if not (dates[0]<anchor<dates[-1]) or anchor in dates: continue
             before=cal[cal.date<anchor]
             if len(before)<2: continue
             first,last=before.iloc[-2],before.iloc[-1]
+            if (anchor-last.date).days>5 or (cal[cal.date>anchor].iloc[0].date-anchor).days>5: continue
             windows.append(dict(holiday=holiday,holiday_date=anchor,
                                 first_date=first.date,last_date=last.date,
                                 first_open=first.open,first_close=first.close,
@@ -220,6 +225,9 @@ def reminders(cal,today,scope='all'):
         for e in preholiday_windows(cal):
             if today in (e['first_date'],e['last_date']):
                 stage='倒数第二个交易日' if today==e['first_date'] else '最后一个交易日'
+                if e['holiday'] in hq.EXTRA:
+                    lines.append(f"{PREHOLIDAY_LABELS[e['holiday']]}｜{e['holiday_date']:%m/%d} 休市，节前最后交易日 {e['last_date']:%m/%d} 美东 12:00 观察做多")
+                    continue
                 lines.append(f"节前对照｜{PREHOLIDAY_LABELS[e['holiday']]} {e['first_date']:%m/%d}–{e['last_date']:%m/%d}（{stage}）｜偏多")
     return lines
 
@@ -391,6 +399,13 @@ def run_backtest(args):
 def self_test():
     import qqq_events as charts
     import holiday_qqq as holidays
+    full=exchange_schedule(date(2026,12,1),date(2028,1,31))
+    holidays.check_extra(full)
+    for w in preholiday_windows(full):
+        if w['holiday'] in hq.EXTRA:
+            assert session_notice(full,w['last_date'],'noon')
+            assert not session_notice(full,w['first_date'],'noon')
+            assert reminders(full,w['first_date'],'holiday')
     holidays.test(sorted(exchange_schedule(date(2022,1,1),date(2027,1,31)).date))
     charts.test(exchange_schedule(date(2026,1,1),date(2027,2,1)))
     me.self_test()
@@ -522,6 +537,12 @@ def main():
         if a.scope in ('holiday','noon','all'):
             import holiday_qqq as holidays
             daily_events=holidays.events(today,a.scope,cal,season_windows(cal),preholiday_windows(cal))
+            for k,y in daily_events:
+                if k in PREHOLIDAY_LABELS and not any(
+                    w['holiday']==k and today in (w['first_date'],w['last_date']) for w in preholiday_windows(cal)):
+                    lines.append(f'{PREHOLIDAY_LABELS[k]}后首个交易日｜{today:%m/%d}')
+                if k in hq.EXTRA:
+                    lines.append(holidays.noon_stats(k,y))
             if ('sep11',today.year) in daily_events and date(today.year,9,11) not in set(cal.date):
                 lines.append('9·11 前一交易日提醒｜今年 9 月 11 日休市，仅看历史走势。')
             lines=notice+season_lines(cal,today,a.scope)+lines
@@ -560,8 +581,10 @@ def main():
         if a.notify:
             try:
                 daily_prices=holidays.fetch()
-                trading_days=sorted(exchange_schedule(date(today.year-7,1,1),date(today.year+1,1,31)).date)
+                trading_days=sorted(exchange_schedule(date(today.year-11,12,1),date(today.year+1,1,31)).date)
                 for k,y in daily_events:
+                    if k in PREHOLIDAY_LABELS:
+                        lines.append(holidays.stats(k,y,trading_days,daily_prices))
                     png,missing=holidays.draw(k,y,trading_days,daily_prices)
                     pictures.append((f'QQQ_{k}_{y}.png',png))
                     if missing: lines.append('行情缺失 '+', '.join(missing))
@@ -589,4 +612,5 @@ def main():
                 deliver_files(chunk,pictures,os.environ['DISCORD_WEBHOOK'],send_discord)
             else: send_discord(chunk)
 if __name__=='__main__': main()
+
 
