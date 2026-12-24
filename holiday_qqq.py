@@ -13,6 +13,7 @@ GROUP={'thanksgiving_eve':'thanksgiving','thank_pair':'thanksgiving',
        'independence_eve':'independence','nas_july':'july'}
 
 def anchor(key,y,days):
+    if key in EXTRA: return date(y,6,19) if key=='juneteenth' else closures(y)[key]
     if key=='july': return min(d for d in days if d.year==y and d.month==7)
     if key=='santa': return sorted(d for d in days if d.year==y and d.month==12)[-5]
     if key in ('thanksgiving','black_friday'):
@@ -28,6 +29,10 @@ def events(today,scope,cal,windows,pre):
         if today==w['last_date'] or (scope!='noon' and today==w['first_date']):
             out.add((w['holiday'],w['holiday_date'].year + int(w['holiday']=='new_year' and w['holiday_date'].month==12)))
     if scope!='noon':
+        for w in pre:
+            after=next((d for d in sorted(cal.date) if d>w['holiday_date']),None)
+            if after==today:
+                out.add((w['holiday'],w['holiday_date'].year))
         for k,b,start,end in windows:
             if today in (b,start):
                 key=GROUP.get(k,k)
@@ -113,3 +118,57 @@ def test(days):
     assert window(days,date(2026,9,11))[3]==date(2026,9,11)
     assert window(days,date(2025,12,25))[4]==date(2025,12,26)
     assert anchor('thanksgiving',2025,days)==date(2025,11,27)
+
+EXTRA={'mlk':'马丁路德金纪念日','presidents':'总统日','good_friday':'耶稣受难日',
+       'memorial':'阵亡将士纪念日','juneteenth':'六月节','labor':'劳动节'}
+
+def closures(y):
+    from dateutil.easter import easter
+    def monday(m,n):
+        first=date(y,m,1)
+        return first+timedelta(days=(-first.weekday())%7+7*(n-1))
+    out={'mlk':monday(1,3),'presidents':monday(2,3),
+         'good_friday':easter(y)-timedelta(days=2),
+         'memorial':monday(6,1)-timedelta(days=7),'labor':monday(9,1)}
+    if y>=2022:
+        june=date(y,6,19)
+        out['juneteenth']=june+timedelta(days={5:-1,6:1}.get(june.weekday(),0))
+    return out
+
+NAMES.update(EXTRA)
+
+def stats(key,year,days,prices):
+    import bisect
+    rates=[]
+    for y in range(year-10,year):
+        d=anchor(key,y,days)
+        if key=='juneteenth' and y<2022: continue
+        if key=='new_year' and d.weekday()==5: continue
+        i=bisect.bisect_left(days,d)
+        if i<2 or i>=len(days) or days[i]==d: continue
+        sample=prices.close.reindex(days[i-2:i+1])
+        if sample.isna().any(): continue
+        a,b,c=sample
+        rates.append((y,int(b>a),int(c>b)))
+    def line(sample):
+        n=len(sample)
+        if not n: return '无完整样本'
+        def rate(i):
+            up=sum(r[i] for r in sample)
+            return f'{up/n:.0%}({up}/{n})'
+        return f'{sample[0][0]}–{sample[-1][0]} 节前 {rate(1)} · 节后 {rate(2)}'
+    return 'QQQ 收盘较前收上涨｜'+NAMES[key]+'\n'+line(rates)+'\n近5年 '+line([r for r in rates if r[0]>=year-5])
+
+def check_extra(cal):
+    planned=['2027-01-18','2027-02-15','2027-03-26','2027-05-31','2027-06-18','2027-09-06']
+    assert sorted(map(str,closures(2027).values()))==planned
+    assert set(cal.date).isdisjoint(closures(2027).values())
+    assert 'juneteenth' not in closures(2021)
+
+# QQQ noon open to regular close, percent. 2017-23 Maxim37 1m, 2026 QQQ regular-session bars.
+NOON={'mlk': (8, 4, 0.13585), 'presidents': (8, 6, 0.12721), 'good_friday': (8, 5, -0.00085), 'memorial': (8, 4, 0.03809), 'juneteenth': (3, 2, 0.01653), 'labor': (8, 6, -0.04496)}
+def noon_stats(k,y):
+    if y<=2026: return '午盘验证样本截至2026年，历史预览不引用未来数据。'
+    n,up,avg=NOON[k]
+    years='2022–23、2026' if k=='juneteenth' else '2017–23、2026'
+    return f'节前12点至收盘上涨 {up/n:.1%}（{up}/{n}），平均 {avg:+.3f}%（{years}）'
