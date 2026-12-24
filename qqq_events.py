@@ -132,12 +132,17 @@ def notice(kind,event,today,cal):
     return '\n'.join(lines),png
 
 def deliver(text,png,kind,event,hook,fallback):
+    deliver_files(text,[(f'QQQ_{kind}_{event}.png',png)],hook,fallback)
+
+def deliver_files(text,files,hook,fallback):
     boundary=uuid.uuid4().hex
     payload=json.dumps({'content':text,'allowed_mentions':{'parse':[]}},ensure_ascii=False)
     body=(f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
-          f'Content-Type: application/json\r\n\r\n{payload}\r\n'
-          f'--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; filename="QQQ_{kind}_{event}.png"\r\n'
-          'Content-Type: image/png\r\n\r\n').encode()+png+f'\r\n--{boundary}--\r\n'.encode()
+          f'Content-Type: application/json\r\n\r\n{payload}\r\n').encode()
+    for i,(name,png) in enumerate(files):
+        body+=(f'--{boundary}\r\nContent-Disposition: form-data; name="files[{i}]"; filename="{name}"\r\n'
+               'Content-Type: image/png\r\n\r\n').encode()+png+b'\r\n'
+    body+=f'--{boundary}--\r\n'.encode()
     try:
         request=Request(hook,data=body,headers={'Content-Type':f'multipart/form-data; boundary={boundary}',
                                               'User-Agent':'DiscordBot (https://github.com/wz924451-lgtm/spx-qqq-calendar, 1.0)'})
