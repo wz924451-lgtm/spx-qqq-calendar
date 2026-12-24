@@ -220,6 +220,24 @@ def reminders(cal,today,scope='all'):
                 lines.append(f"节前对照｜{PREHOLIDAY_LABELS[e['holiday']]} {e['first_date']:%m/%d}–{e['last_date']:%m/%d}（{stage}）｜偏多")
     return lines
 
+def session_notice(cal, today, scope):
+    rows=cal[cal.date==today]
+    if rows.empty: return []
+    close=pd.Timestamp(rows.iloc[0].close)
+    def clocks(t):
+        return f"美东 {t:%H:%M}（北京 {t.tz_convert('Asia/Shanghai'):%m/%d %H:%M}）"
+    lines=[]
+    if scope in ('holiday','all','noon'):
+        for e in preholiday_windows(cal):
+            if today==e['last_date']:
+                noon=close.replace(hour=12,minute=0)
+                lines.append(f"**{PREHOLIDAY_LABELS[e['holiday']]}前最后交易日｜QQQ 做多计划**\n⏰ {clocks(noon)}")
+    if scope=='noon' and not lines: return []
+    if close.hour<16 or lines:
+        label='🚨 今日半日市' if close.hour<16 else '今日正股'
+        lines.insert(0,f"**{label}｜{clocks(close)}收盘**")
+    return lines
+
 def send_discord(message):
     hook=os.getenv('DISCORD_WEBHOOK','').strip()
     if not hook: raise RuntimeError('DISCORD_WEBHOOK 未配置')
@@ -264,6 +282,9 @@ def self_test():
            date(2024,12,23),date(2024,12,24),date(2024,12,26),date(2024,12,31),date(2025,1,2),date(2025,1,3)]
     cal=pd.DataFrame([dict(date=d,open=pd.Timestamp(f'{d} 09:30',tz=NY),
              close=pd.Timestamp(f'{d} {"13:00" if (d.month,d.day) in [(11,29),(12,24)] else "16:00"}',tz=NY)) for d in dates])
+    assert not session_notice(cal,date(2024,12,23),'noon')
+    alert=session_notice(cal,date(2024,12,24),'noon')
+    assert '半日市' in alert[0] and '12/25 02:00' in alert[0] and '12:00' in alert[1]
     ev={r['event']:r for r in holiday_events(cal)}
     assert ev['black_friday']['layout_date']==date(2024,11,27)
     assert ev['thanksgiving_eve']['layout_date']==date(2024,11,26)
@@ -340,7 +361,7 @@ def main():
     p.add_argument('--mode',choices=['self-test','calendar','backtest','macro-backtest','test-notification','published-stats'],default='self-test')
     p.add_argument('--date',help='仅供历史日期预览，不发送 Discord')
     p.add_argument('--notify',action='store_true')
-    p.add_argument('--scope',choices=['all','month','holiday','macro-am','macro-pm'],default='all')
+    p.add_argument('--scope',choices=['all','month','holiday','macro-am','macro-pm','noon'],default='all')
     p.add_argument('--qqq-bars',help='宏观回测的QQQ一分钟行情')
     p.add_argument('--gap-min-pct',type=float,default=0.,help='宏观回测的最小缺口绝对百分比，默认0')
     p.add_argument('--spy-bars',help='可选SPY一分钟数据，仅独立节前效应对照')
@@ -362,9 +383,14 @@ def main():
     today=date.fromisoformat(a.date) if a.date else pd.Timestamp.now(tz=NY).date()
     if a.date and a.notify: p.error('历史预览不可发送通知')
     lines=[]; keys=set()
-    if a.scope in ('all','month','holiday'):
+    notice=[]
+    if a.scope in ('all','month','holiday','noon'):
         cal=exchange_schedule(date(today.year-1,12,1),date(today.year+1,1,31))
-        lines=reminders(cal,today,a.scope)
+        notice=session_notice(cal,today,a.scope)
+        lines=reminders(cal,today,a.scope) if a.scope!='noon' else []
+        if a.scope in ('holiday','noon','all'):
+            lines=notice+lines
+            notice=[]
         if a.scope in ('all','month') and today in set(cal.date):
             same=cal[(pd.to_datetime(cal.date).dt.year==today.year)&(pd.to_datetime(cal.date).dt.month==today.month)]
             if not same.empty and max(same.date)==today: keys.add('MONTH')
@@ -383,8 +409,12 @@ def main():
             if today in dates and (a.scope=='all' or (kind=='FOMC')==(a.scope=='macro-pm')):
                 keys.add(kind)
     if not lines: print(f'{today}: 无日历事件'); return
+    lines=notice+lines
     refs=published.notes(keys)
-    msg=f'📅 **QQQ｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
+    prefix=''
+    if lines[0].startswith('**🚨'):
+        prefix=lines.pop(0)+'\n'
+    msg=prefix+f'📅 **QQQ｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
     print(msg)
     if refs:
         print('第三方统计（非QQQ胜率）', *refs, sep='\n')
