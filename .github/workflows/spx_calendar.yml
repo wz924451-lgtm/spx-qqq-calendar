@@ -37,8 +37,8 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python spx_calendar.py --mode self-test
-      - name: QQQ holiday charts
-        if: github.event.schedule == '30 9 * * 1-5' || github.event.schedule == '0 11 * * 1-5'
+      - name: Holiday and SPX month-end charts
+        if: github.event.schedule == '30 9 * * 1-5' || github.event.schedule == '0 11 * * 1-5' || github.event.schedule == '17 11 * * 1-5'
         continue-on-error: true
         run: |
           pip install 'matplotlib>=3.8,<4'
