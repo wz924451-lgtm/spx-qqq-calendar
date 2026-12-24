@@ -408,6 +408,8 @@ def self_test():
             assert reminders(full,w['first_date'],'holiday')
     holidays.test(sorted(exchange_schedule(date(2022,1,1),date(2027,1,31)).date))
     charts.test(exchange_schedule(date(2026,1,1),date(2027,2,1)))
+    import spx_month_chart
+    spx_month_chart.test(exchange_schedule(date(2026,1,1),date(2026,12,31)))
     me.self_test()
     sessions=exchange_schedule(date(2025,12,1),date(2028,1,31))
     windows=season_windows(sessions)
@@ -591,11 +593,23 @@ def main():
             except Exception as err:
                 print('Daily charts failed:',type(err).__name__)
                 lines.append('部分日 K 图暂不可用，保留文字提醒。')
+    if 'MONTH' in keys:
+        lines.append('📊 SPX 过去11个月末｜左图为全天相对开盘涨跌幅，右图为最后30分钟点数变化。虚线标记收盘前10分钟。')
+        if a.notify:
+            try:
+                import spx_month_chart
+                png,missing=spx_month_chart.render(cal,today)
+                pictures.append((f'SPX_month_end_{today}.png',png))
+                if missing: lines.append('SPX 行情不全，未绘制 '+', '.join(missing))
+            except Exception as exc:
+                print('SPX chart unavailable:',type(exc).__name__)
+                lines.append('SPX 图片暂不可用，仅保留日历提醒。')
     refs=published.notes(keys)
     prefix=''
     if lines[0].startswith('**🚨'):
         prefix=lines.pop(0)+'\n'
-    msg=prefix+f'📅 **QQQ｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
+    label='QQQ + SPX' if 'MONTH' in keys else 'QQQ'
+    msg=prefix+f'📅 **{label}｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
     print(msg)
     if refs:
         print('第三方统计（非QQQ胜率）', *refs, sep='\n')
