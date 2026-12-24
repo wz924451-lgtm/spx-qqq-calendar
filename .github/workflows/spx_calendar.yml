@@ -9,15 +9,23 @@ name: SPX calendar research
       timezone: 'America/New_York'
     - cron: '0 11 * * 1-5'
       timezone: 'America/New_York'
+    # 5 / 15 / 45-minute completed opening snapshots; ET handles DST.
+    - cron: '37 9 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '47 9 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '17 10 * * 1-5'
+      timezone: 'America/New_York'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'self-test / calendar / test-notification'
+        description: 'self-test / calendar / test-notification / gap-preview'
         type: choice
         options:
           - self-test
           - calendar
           - test-notification
+          - gap-preview
         default: self-test
 permissions:
   contents: read
@@ -26,6 +34,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   calendar:
+    if: github.event.schedule != '37 9 * * 1-5' && github.event.schedule != '47 9 * * 1-5' && github.event.schedule != '17 10 * * 1-5' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'gap-preview')
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -93,3 +102,34 @@ jobs:
             python spx_calendar.py --mode "$RUN_MODE"
           fi
 
+
+
+  gap-watch:
+    if: github.event.schedule == '37 9 * * 1-5' || github.event.schedule == '47 9 * * 1-5' || github.event.schedule == '17 10 * * 1-5' || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'self-test' || inputs.mode == 'gap-preview'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt 'lxml>=5,<7'
+      - run: python qqq_gap_watch.py --self-test
+      - name: Opening gap alert or preview
+        if: github.event_name == 'schedule' || inputs.mode == 'gap-preview'
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          SCHEDULE: ${{ github.event.schedule }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != schedule ]; then
+            python qqq_gap_watch.py --stage 5 --force-context
+            exit
+          fi
+          case "$SCHEDULE" in
+            '37 9 * * 1-5') stage=5 ;;
+            '47 9 * * 1-5') stage=15 ;;
+            '17 10 * * 1-5') stage=45 ;;
+            *) exit 0 ;;
+          esac
+          python qqq_gap_watch.py --stage "$stage" --notify
