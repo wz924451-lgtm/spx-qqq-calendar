@@ -429,6 +429,7 @@ def self_test():
     charts.test(exchange_schedule(date(2026,1,1),date(2027,2,1)))
     import spx_month_chart
     spx_month_chart.test(exchange_schedule(date(2026,1,1),date(2026,12,31)))
+    spx_month_chart.test_watch(exchange_schedule(date(2025,12,1),date(2027,12,31)))
     me.self_test()
     sessions=exchange_schedule(date(2025,12,1),date(2028,1,31))
     windows=season_windows(sessions)
@@ -558,7 +559,7 @@ def main():
     daily_events=[]
     notice=[]
     if a.scope in ('all','month','holiday','noon'):
-        cal=exchange_schedule(date(today.year-1,12,1),date(today.year+1,1,31))
+        cal=exchange_schedule(date(today.year-1,1,1),date(today.year+1,1,31))
         if a.scope=='month' and not a.date:
             try:
                 import mu_month
@@ -606,6 +607,11 @@ def main():
                 else:
                     send_discord(msg)
         if a.scope!='all' or not lines: return
+    watches=[]
+    if a.scope in ('month','all'):
+        import spx_month_chart
+        watches=spx_month_chart.watch_due(cal,today)
+        lines.extend(w[2] for w in watches)
     if not lines: print(f'{today}: 无日历事件'); return
     lines=notice+lines
     pictures=[]
@@ -644,12 +650,22 @@ def main():
             except Exception as exc:
                 print('MU chart unavailable:',type(exc).__name__)
                 lines.append('MU 图片暂不可用。')
+    if watches and a.notify:
+        for k,event,_ in watches:
+            try:
+                past=exchange_schedule(date(event.year-3,1,1),date(event.year-1,12,31))
+                png,summary=spx_month_chart.watch_chart(past,k,event)
+                lines.append(summary)
+                if png: pictures.append((f'SPX_watch_{event}.png',png))
+            except Exception as exc:
+                print('SPX watch data unavailable:',type(exc).__name__)
+                lines.append('历年 SPX 走势图暂不可用，保留日期提醒。')
     refs=published.notes(keys)
     prefix=''
     if lines[0].startswith('**🚨'):
         prefix=lines.pop(0)+'\n'
     label='QQQ + SPX + MU' if 'MONTH' in keys else 'QQQ'
-    if a.scope=='month': label='月末开盘提醒｜SPX · QQQ · MU'
+    if a.scope=='month': label='月末开盘提醒｜SPX · QQQ · MU' if 'MONTH' in keys else 'SPX 尾盘观察'
     msg=prefix+f'📅 **{label}｜{today} 美东**\n'+'\n\n'.join(lines)+'\n仅日历提醒，非交易信号。'
     print(msg)
     if refs:
@@ -667,6 +683,7 @@ def main():
                 deliver_files(chunk,pictures,os.environ['DISCORD_WEBHOOK'],send_discord)
             else: send_discord(chunk)
 if __name__=='__main__': main()
+
 
 
 
