@@ -16,7 +16,9 @@ def sessions(cal,today):
     return table.loc[periods].iloc[::-1]
 
 def series(cal,today,minute_source=SOURCE,close_source=CLOSE):
-    table=sessions(cal,today)
+    return read_sessions(sessions(cal,today),minute_source,close_source)
+
+def read_sessions(table,minute_source=SOURCE,close_source=CLOSE,ranges=None):
     select={str(d).encode() for d in table.date}
     stream=urlopen(minute_source,timeout=95) if minute_source==SOURCE else open(minute_source,'rb')
     with stream as f:
@@ -40,10 +42,14 @@ def series(cal,today,minute_source=SOURCE,close_source=CLOSE):
             z=z.reindex(grid)
             a=np.r_[z.open.iloc[0],z.close.to_numpy()[:-1],float(end)]
             if np.isfinite(a).all() and (a>0).all(): path=a
+        if ranges is not None and path is not None:
+            hi=max(path[-11],end,z.high.tail(10).max())
+            lo=min(path[-11],end,z.low.tail(10).min())
+            ranges[r.date]=hi-lo
         out.append((r.date,r.close,path))
     return out
 
-def draw(rows,today,symbol="SPX"):
+def draw(rows,today,symbol="SPX",watch=None):
     mu=symbol=="MU"
     import matplotlib
     matplotlib.use('Agg')
@@ -53,20 +59,23 @@ def draw(rows,today,symbol="SPX"):
     zh=font is not None
     if zh: plt.rcParams['font.family']=[font,'DejaVu Sans']
     ink='#112d4e'; muted='#49637c'; gold='#a66406'
-    fig,axes=plt.subplots(11,2,figsize=(11,20),gridspec_kw={'width_ratios':[1.44,1]},facecolor='#f2f6fb')
-    fig.subplots_adjust(left=.077,right=.971,top=.926,bottom=.045,wspace=.18,hspace=.69)
-    fig.text(.034,.969,symbol+'   /   '+('月末最后交易日' if zh else 'Month-end sessions')+f'     {rows[-1][0]:%Y.%m} – {rows[0][0]:%Y.%m}',fontsize=20,weight='bold',color=ink)
-    fig.text(.035,.947,'全天走势   ·   相对开盘涨跌幅' if zh else 'Full session   /   % from open',fontsize=13,color=muted)
+    fig,axes=plt.subplots(len(rows),2,figsize=(11,8 if watch else 20),squeeze=False,gridspec_kw={'width_ratios':[1.44,1]},facecolor='#f2f6fb')
+    fig.subplots_adjust(left=.077,right=.971,top=.814 if watch else .926,bottom=.095 if watch else .045,wspace=.18,hspace=.69)
+    heading=('月末最后交易日' if zh else 'Month-end sessions')
+    if watch:
+        heading=('10 月末' if zh else 'October month-end') if watch=='oct' else watch+(' 历年同日' if zh else ' same date')
+    fig.text(.034,.937 if watch else .969,symbol+'   /   '+heading+f'     {rows[-1][0]:%Y.%m} – {rows[0][0]:%Y.%m}',fontsize=20,weight='bold',color=ink)
+    fig.text(.035,.877 if watch else .947,'全天走势   ·   相对开盘涨跌幅' if zh else 'Full session   /   % from open',fontsize=13,color=muted)
     heading='最后 30 分钟   ·   点数变化' if zh else 'Last 30 min   /   points'
     if mu: heading='尾盘走势 %   ·   标题为美元涨跌' if zh else 'Last 30 min (%) / changes in USD'
-    fig.text(.643,.947,heading,fontsize=13,color=muted)
+    fig.text(.643,.877 if watch else .947,heading,fontsize=13,color=muted)
     for (d,close,p),(left,right) in zip(rows,axes):
         quarter=d.month%3==0
         title=str(d)+(('   季末' if zh else '   Q-end') if quarter else '')
         left.set_title(title,loc='left',weight='bold',fontsize=12,color=gold if quarter else ink)
         if p is None:
             for ax in (left,right): ax.axis('off')
-            left.text(.05,.4,'数据不全' if zh else 'Incomplete data')
+            left.text(.05,.4,str(d)+'   '+(('休市' if zh else 'Closed') if close is None else ('数据不全' if zh else 'Incomplete data')))
             continue
         if mu:
             full=np.asarray(p['pct'])
@@ -130,3 +139,57 @@ def test(cal):
     assert rows.date.iloc[-1]==date(2026,1,30)
     assert rows.date.iloc[1]==date(2026,10,30)
 
+
+
+# Fixed dates never roll to a different trading day. October uses its final session.
+WATCH={'05-01':30,'06-05':10,'07-31':10,'oct':30,'11-20':30,'12-18':10}
+
+def target(key,year,days):
+    if key=='oct':
+        return max(d for d in days if d.year==year and d.month==10)
+    return date.fromisoformat(f'{year}-{key}')
+
+def watch_due(cal,today):
+    days=set(cal.date)
+    if today not in days: return []
+    out=[]
+    for k,minutes in WATCH.items():
+        event=target(k,today.year,days)
+        if today not in (event,max(d for d in days if d<event)): continue
+        name='10 月最后交易日' if k=='oct' else f'{event:%m/%d}'
+        label='今日' if today==event else '前一交易日预告'
+        msg=f'**SPX 尾盘观察｜{name} · {label}**'
+        if event not in days:
+            msg+=f'\n{event} 休市，仅回顾历史，不顺延。'
+        else:
+            close=cal.loc[cal.date==event,'close'].iloc[0]
+            t=close-pd.Timedelta(minutes=minutes)
+            bj=t.tz_convert('Asia/Shanghai')
+            msg+=f'\n{event} 美东 {t:%H:%M} 至 {close:%H:%M}（北京 {bj:%m/%d %H:%M} 起）'
+        out.append((k,event,msg))
+    return out
+
+def watch_chart(cal,key,event):
+    days=set(cal.date)
+    wanted=[target(key,event.year-i,days) for i in (1,2,3)]
+    table=cal[cal.date.isin(wanted)]
+    ranges={}
+    rows={d:(cl,p) for d,cl,p in read_sessions(table,ranges=ranges)} if len(table) else {}
+    data=[(d,*rows.get(d,(None,None))) for d in wanted]
+    summary=['往年 SPX 涨跌点数｜末30分 / 10分 / 5分 · 末10分高低差']
+    for d,cl,p in data:
+        line='休市' if cl is None else '行情缺失'
+        if p is not None:
+            line=' / '.join(f'{p[-1]-p[-i-1]:+.2f}' for i in (30,10,5))
+        if d in ranges: line+=f' · {ranges[d]:.2f}'
+        summary.append(f'{d}   {line}')
+    summary.append('仅3年回顾，金线为末10分钟，蓝线为末5分钟。')
+    png=draw(data,event,watch=key) if any(p is not None for _,_,p in data) else None
+    return png,'\n'.join(summary)
+
+def test_watch(cal):
+    expected=['04-30','06-04','07-30','10-28','10-29','11-19','12-17']
+    assert [d.strftime('%m-%d') for d in sorted(cal.date) if d.year==2027 and watch_due(cal,d)]==expected
+    assert '休市' in watch_due(cal,date(2027,4,30))[0][2]
+    assert '15:50' in watch_due(cal,date(2026,6,5))[0][2]
+    assert '15:30' in watch_due(cal,date(2026,11,20))[0][2]
