@@ -56,7 +56,10 @@ def holiday_events(cal):
         adjacent(thanksgiving(y),'thanksgiving_eve','black_friday')
         adjacent(observed(date(y,12,25)),'christmas_eve','post_christmas')
         adjacent(observed(date(y,7,4)),'independence_eve')
-        adjacent(observed(date(y,1,1)),None,'new_year_first')
+        # NYSE can remain open on Dec 31 when Jan 1 is Saturday.
+        if dates[0]<date(y,1,1):
+            first=next((d for d in dates if d.year==y and d.month==1),None)
+            if first: add('new_year_first',first)
     return sorted(ev,key=lambda r:(r['target_date'],r['event']))
 
 # Reference idea (not copied code): QuantConnect, Pre Holiday Effect
@@ -220,6 +223,111 @@ def reminders(cal,today,scope='all'):
                 lines.append(f"节前对照｜{PREHOLIDAY_LABELS[e['holiday']]} {e['first_date']:%m/%d}–{e['last_date']:%m/%d}（{stage}）｜偏多")
     return lines
 
+# Rates compare the close before the first session with the final close.
+# Long samples: Stock Trader's Almanac July 2026 newsletter, Nov 24 2026
+# December Outlook p.21, and LPL's 2025 Santa Claus Rally research.
+LONG_RATES = {
+    'july': '2005–25 90.5%（19/21）',
+    'nas_july': '2005–25 85.7%（18/21）',
+    'thanksgiving_eve': '1952–2025 77.0%（57/74）',
+    'black_friday': '1952–2025 71.6%（53/74）',
+    'thank_pair': '1952–2025 85.1%（63/74）',
+    'santa': '1950起至2025年报告 78%',
+}
+SEASON_NAMES = {**LABELS, 'july':'7月首日','nas_july':'7月首日',
+                'thank_pair':'感恩节周三至周五','santa':'圣诞行情（年末5日＋年初2日）',
+                'new_year_eve':'元旦前最后交易日'}
+
+def season_windows(cal):
+    days=sorted(cal.date)
+    positions={d:i for i,d in enumerate(days)}
+    events=[(e['event'],e['layout_date'],e['target_date'],e['target_date'])
+            for e in holiday_events(cal)]
+    for year in sorted({d.year for d in days}):
+        july=[d for d in days if d.year==year and d.month==7]
+        if july and positions[july[0]]:
+            for key in ('july','nas_july'):
+                events.append((key,days[positions[july[0]]-1],july[0],july[0]))
+        th=thanksgiving(year)
+        wed,fri=th-timedelta(days=1),th+timedelta(days=1)
+        if positions.get(wed) and fri in positions:
+            events.append(('thank_pair',days[positions[wed]-1],wed,fri))
+        dec=[d for d in days if d.year==year and d.month==12]
+        jan=[d for d in days if d.year==year+1 and d.month==1]
+        if len(dec)>=6 and len(jan)>=2:
+            events.append(('santa',dec[-6],dec[-5],jan[1]))
+            if date(year+1,1,1).weekday()!=5:
+                events.append(('new_year_eve',dec[-2],dec[-1],dec[-1]))
+    return sorted(events,key=lambda event:event[2])
+
+FRED_URL='https://fred.stlouisfed.org/graph/fredgraph.csv?id=SP500,NASDAQCOM'
+
+def season_results(data):
+    data=data.copy()
+    data.index=pd.to_datetime(data.index).date
+    cal=exchange_schedule(date(2016,12,1),date(max(data.index).year+1,1,31))
+    results={key:{} for key in SEASON_NAMES}
+    for key,base,start,end in season_windows(cal):
+        if start.year<2017: continue
+        series=data['NASDAQCOM' if key=='nas_july' else 'SP500']
+        a,b=series.get(base),series.get(end)
+        if pd.notna(a) and pd.notna(b) and a>0 and b>0:
+            results[key][start.year]=int(b>a)
+    return results
+
+# FRED through 2026-12-23. Start year -> positive close-to-close return.
+SNAPSHOT={'black_friday': {2017: 1, 2018: 0, 2019: 0, 2020: 1, 2021: 0, 2022: 0, 2023: 1, 2024: 1, 2025: 1, 2026: 1},
+ 'christmas_eve': {2017: 0, 2018: 0, 2019: 0, 2020: 1, 2021: 1, 2022: 1, 2023: 1, 2024: 1, 2025: 1},
+ 'independence_eve': {2017: 1, 2018: 0, 2019: 1, 2020: 1, 2021: 1, 2022: 1, 2023: 1, 2024: 1, 2025: 1, 2026: 1},
+ 'july': {2017: 1, 2018: 1, 2019: 1, 2020: 1, 2021: 1, 2022: 1, 2023: 1, 2024: 1, 2025: 0, 2026: 0},
+ 'nas_july': {2017: 0, 2018: 1, 2019: 1, 2020: 1, 2021: 1, 2022: 1, 2023: 1, 2024: 1, 2025: 0, 2026: 0},
+ 'new_year_eve': {2017: 0, 2018: 1, 2019: 1, 2020: 1, 2022: 0, 2023: 0, 2024: 0, 2025: 0},
+ 'new_year_first': {2017: 1, 2018: 1, 2019: 1, 2020: 1, 2021: 0, 2022: 1, 2023: 0, 2024: 0, 2025: 0, 2026: 1},
+ 'post_christmas': {2017: 0, 2018: 1, 2019: 1, 2020: 1, 2021: 1, 2022: 0, 2023: 1, 2024: 0, 2025: 0},
+ 'santa': {2017: 1, 2018: 1, 2019: 1, 2020: 1, 2021: 1, 2022: 1, 2023: 0, 2024: 0, 2025: 0},
+ 'sep11': {2017: 1, 2018: 1, 2019: 1, 2020: 1, 2023: 1, 2024: 1, 2025: 1, 2026: 1},
+ 'thank_pair': {2017: 1, 2018: 0, 2019: 1, 2020: 1, 2021: 0, 2022: 1, 2023: 1, 2024: 1, 2025: 1, 2026: 1},
+ 'thanksgiving_eve': {2017: 0, 2018: 1, 2019: 1, 2020: 0, 2021: 1, 2022: 1, 2023: 1, 2024: 0, 2025: 1, 2026: 0}}
+
+def updated_results():
+    results={k:v.copy() for k,v in SNAPSHOT.items()}
+    try:
+        with urlopen(FRED_URL,timeout=8) as response:
+            current=season_results(pd.read_csv(response,index_col=0))
+        for key,values in current.items():
+            results[key].update(values)
+    except Exception as exc:
+        print('FRED unavailable, using dated snapshot',type(exc).__name__)
+    return results
+
+def rate_text(values, first, last):
+    sample=[v for y,v in values.items() if first<=y<=last]
+    if not sample: return f'{first}–{last} 无样本'
+    n=sum(sample)
+    return f'{first}–{last} {n/len(sample):.1%}（{n}/{len(sample)}）'
+
+def season_lines(cal,today,scope,results=None):
+    due=[w for w in season_windows(cal) if today==w[2] or
+         (scope!='noon' and today==w[1])]
+    if not due or (scope=='noon' and not any(
+            today==w['last_date'] for w in preholiday_windows(cal))): return []
+    if results is None: results=updated_results()
+    lines=[]
+    for key,base,start,end in due:
+        index='纳斯达克综合指数' if key=='nas_july' else '标普500'
+        tag='提前一天' if today==base else '今日开始'
+        last=start.year-1
+        values=results[key]
+        history=LONG_RATES.get(key) if last>=2025 else None
+        if not history: history=rate_text(values,2017,last) if last>=2017 else '无样本'
+        recent=rate_text(values,last-4,last)
+        title=f"**{tag}｜{SEASON_NAMES[key]} · {index}**"
+        period=f"{base:%m/%d} 收盘 → {end:%m/%d} 收盘"
+        lines.append(f"{title}\n{period}\n历史上涨 {history}\n近5年 {recent}")
+    lines[-1]+='\n按起始年统计，仅计有效指数样本，不代表午盘或期权胜率。'
+    return lines
+
+
 def session_notice(cal, today, scope):
     rows=cal[cal.date==today]
     if rows.empty: return []
@@ -282,6 +390,15 @@ def run_backtest(args):
 
 def self_test():
     me.self_test()
+    sessions=exchange_schedule(date(2025,12,1),date(2028,1,31))
+    windows=season_windows(sessions)
+    assert ('santa',date(2026,12,23),date(2026,12,24),date(2027,1,5)) in windows
+    assert ('thank_pair',date(2026,11,24),date(2026,11,25),date(2026,11,27)) in windows
+    assert not any(k=='sep11' and d.year==2027 for k,b,d,e in windows)
+    assert '3/5' in rate_text(SNAPSHOT['july'],2022,2026)
+    assert '4/4' in rate_text(SNAPSHOT['sep11'],2022,2026)
+    assert len(season_lines(sessions,date(2026,6,30),'holiday',SNAPSHOT))==2
+    assert not season_lines(sessions,date(2026,6,30),'noon',SNAPSHOT)
     # Synthetic exchange sessions for a controlled November/December/New Year test.
     dates=[date(2024,11,25),date(2024,11,26),date(2024,11,27),date(2024,11,29),
            date(2024,12,23),date(2024,12,24),date(2024,12,26),date(2024,12,31),date(2025,1,2),date(2025,1,3)]
@@ -398,7 +515,7 @@ def main():
         notice=session_notice(cal,today,a.scope)
         lines=reminders(cal,today,a.scope) if a.scope!='noon' else []
         if a.scope in ('holiday','noon','all'):
-            lines=notice+lines
+            lines=notice+season_lines(cal,today,a.scope)+lines
             notice=[]
         if a.scope in ('all','month') and today in set(cal.date):
             same=cal[(pd.to_datetime(cal.date).dt.year==today.year)&(pd.to_datetime(cal.date).dt.month==today.month)]
@@ -436,3 +553,4 @@ def main():
         if current: chunks.append(current)
         for chunk in chunks: send_discord(chunk)
 if __name__=='__main__': main()
+
