@@ -16,7 +16,7 @@ UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.3
 SEC_UA="QQQGapResearch https://github.com/wz924451-lgtm/spx-qqq-calendar"
 SEC_TICKERS={"NVDA":1045810,"MU":723125,"AMD":2488,"AVGO":1730168,"MSFT":789019,
              "META":1326801,"AMZN":1018724,"AAPL":320193,"GOOGL":1652044,"TSLA":1318605,"QCOM":804328,"ORCL":1341439,"TXN":97476}
-WINDOWS=(0,5,15,45)  # 0 = 09:25 premarket, not a regular-session open
+WINDOWS=(0,5,15,30,45)  # 0 = 09:25 premarket, not a regular-session open
 GAP_MIN=.7
 BLS_URL="https://www.bls.gov/schedule/{y}/{m}_sched_list.htm"
 BEA_URL="https://apps.bea.gov/API/signup/release_dates.json"
@@ -110,27 +110,66 @@ def gap_band(gap):
     if abs(gap)<GAP_MIN-1e-9: return None
     return "大缺口 >1%" if abs(gap)>1+1e-9 else "中等缺口 0.7%–1%"
 
+def previous_position(prev,prior):
+    """Only previous completed sessions; same raw Yahoo OHLC basis as gap."""
+    d=chart("QQQ","1d","2y")
+    d=d[d.index.date<=prev].dropna(subset=["high","close"])
+    if len(d)<252 or d.index[-1].date()!=prev or abs(float(d.close.iloc[-1])-prior)>.03:
+        raise ValueError("position history missing or mismatched")
+    return {n:pct(prior,float(d.high.tail(n).round(2).max())) for n in (20,60,252)}
+
+def position_line(pos,gap):
+    if pos is None:return "高位背景：历史日线不足，不判定位置。"
+    line="昨收距历史最高价（仅前一交易日及以前）："+ "｜".join(f"{n}日 {pos[n]:+.2f}%" for n in (20,60,252))
+    if gap>0:
+        line+="。近3年高开≥0.7%且昨收距60日高点≤1%：砸盘3/21，其他31/112；不能仅凭高位做空。"
+        if gap>1+1e-9 and pos[20]>=-1:
+            line+=" ⚠️ 大幅高开且距20日高点≤1%：历史砸盘4/10、强融涨0/10；小样本风险标签，不是独立做空信号。"
+    return line
+
 def direction(q,s,mins):
     if not gap_band(q["gap"]): return None
-    sign=-1 if q["gap"]>0 else 1
-    hit=q["low"]<=q["prior"] if sign<0 else q["high"]>=q["prior"]
-    if hit: return "目标已触及前收盘（0%），不追反转；警惕二次波动。"
-    if s is None: return "SOXX行情不完整，方向未确认；不得把新闻当作入场信号。"
-    q_move=q["change"]*sign>0; s_move=s["change"]*sign>0
-    q_break=q["last"]<q["lo"] if sign<0 else q["last"]>q["hi"]
-    s_break=s["last"]<s["lo"] if sign<0 else s["last"]>s["hi"]
-    label="做空回补" if sign<0 else "做多回补"
+    high=q["gap"]>0
+    hit=q["low"]<=q["prior"] if high else q["high"]>=q["prior"]
+    extended=q["high"]>=q["opening"]*1.01 if high else q["low"]<=q["opening"]*.99
+    if hit:return "目标已触及前收盘（0%），回补研究已完成，不追反转；警惕二次波动。"
+    if extended:return "顺势目标已触及开盘价再涨/跌1%，不追涨杀跌；仍可能反转，全天是否不回补尚未知。"
+    if s is None:return "SOXX行情不完整，方向未确认；不得把新闻当作入场信号。"
+    up=q["change"]>0 and s["change"]>0
+    down=q["change"]<0 and s["change"]<0
+    up_break=up and q["last"]>q["hi"] and s["last"]>s["hi"]
+    down_break=down and q["last"]<q["lo"] and s["last"]<s["lo"]
     if mins==5:
-        return f"开盘5分钟区间已形成，观察{label}；等后续已收完的5分钟K线和SOXX同向确认，不在首根K线盲猜。"
-    if q_break and s_break and q_move and s_move:
-        if mins==45: return f"{label}方向共振（10:15快照）；已到观察截止，不追新仓。若已有观察仓，按事先设定风险退出。"
-        return f"{label}候选：QQQ与SOXX当前已收完的5分钟K线均突破各自开盘区间，且相对开盘同向。仅是研究信号，先查价差、事件和风险。"
+        return "开盘5分钟区间已形成，观察回补与顺势扩张两种方向；等后续完成的5分钟K线双突破，不盲猜。"
+    if up_break or down_break:
+        label=("做多融涨" if high else "做多回补") if up_break else ("做空回补" if high else "做空延续")
+        if mins==45:return f"{label}方向共振（10:15快照）；已到观察截止，不追新仓。已有仓位仅按事先设定风险退出。"
+        return f"{label}候选：QQQ/SOXX同向突破各自开盘5分钟区间，且均处于各自开盘价同侧。仅研究候选，先查价差、事件与风险。"
     if mins==45:
-        if not q_move and not s_move: return "10:15两者均未向回补方向走弱/走强：放弃反转观察（拟议时间止损，非已验证期权收益）。"
-        return "10:15仍未形成双标的共振，结束新入场观察；不因缺口未补而硬等。"
-    if q_break and q_move and s_move: return f"QQQ已突破开盘区间，SOXX同向但尚未突破它自己的区间：仅观察{label}，未完全确认。"
-    if q_move and s_move: return f"QQQ/SOXX同向但未双突破开盘区间：等待{label}确认。"
-    return "两者未同向确认：不做反转方向判断，防止顺势继续扩张缺口。"
+        return "10:15未形成双突破确认，放弃新方向观察；不因缺口未补而硬等，不追新仓。"
+    if up or down:
+        label=("高开延续偏多" if high else "低开回补偏多") if up else ("高开回补偏空" if high else "低开延续偏空")
+        return f"QQQ/SOXX同向（{label}），尚未双突破各自开盘区间；仅观察，不猜方向。"
+    return "QQQ/SOXX分化或横盘：方向不明确，等待确认。"
+
+def directional_history(gap,mins):
+    # Same cohort for both outcomes; no endpoint hit before cutoff; complete QQQ/SOXX.
+    # Entries (up N, fill, extension, down N, fill, extension).
+    vals={15:(18,1,7,20,12,3),30:(33,3,13,25,13,1),45:(33,2,12,22,11,0)} if gap>0 else {15:(27,14,3,12,2,8),30:(25,14,1,18,1,11),45:(24,10,1,13,1,9)}
+    if mins not in vals:return ""
+    a,b,c,d,e,f=vals[mins]
+    return f"历史{mins}分钟条件统计（两种目标均未触及、双标的有效）：向上双突破{a}次，后来回补{b}次、顺势扩张1%且未回补{c}次；向下双突破{d}次，后来回补{e}次、顺势扩张{f}次。其余可能横盘/其他路径。样本内描述，非交易胜率。"
+
+def optional_context(op,prev,cut,prior,pre=False):
+    def safe(sym):
+        try:return market_retry(sym,op,prev,cut,pre=pre)
+        except Exception:print(sym+" auxiliary data unavailable");return None
+    def pos():
+        try:return previous_position(prev,prior)
+        except Exception:print("QQQ previous position unavailable");return None
+    with ThreadPoolExecutor(max_workers=3) as p:
+        a=p.submit(safe,"SOXX");b=p.submit(safe,"SPY");c=p.submit(pos)
+        return a.result(),b.result(),c.result()
 
 def economic(today,now):
     result=[]; errs=[]
@@ -276,23 +315,32 @@ def band_history(gap):
         "近3年大幅低开：70天中15天回补（21.4%）；15/15在前30分钟出现回补前低点；SOXX同期15/15上涨，14/15涨幅更大。",
         "10:15仍未回补且两者价格均不高于各自开盘价：历史0/27后来补缺口；非农大幅低开6次0次补缺口。样本小，不能保证。"]
 
-def premarket_message(today,cut,q,s):
+def extension_history(gap):
+    medium=abs(gap)<=1+1e-9
+    if gap>0:
+        return ("高开0.7%–1%：全天不回补且盘中再涨0.5% 31/63、再涨1% 11/63。" if medium else "高开>1%：全天不回补且盘中再涨0.5% 39/70、再涨1% 15/70。")+" 26个强融涨日SOXX全部同步上涨，23次涨幅更大；23/26上涨目标前低点在45分钟内。"
+    return ("低开0.7%–1%：全天不回补且盘中再跌0.5% 14/30、再跌1% 9/30。" if medium else "低开>1%：全天不回补且盘中再跌0.5% 37/70、再跌1% 23/70。")
+
+def premarket_message(today,cut,q,s,spy=None,pos=None):
     high=q["gap"]>0
-    title="盘前高开风险：留意砸盘" if high else "盘前低开风险：留意反弹"
+    title="盘前高开：砸盘或融涨观察" if high else "盘前低开：回补或延续观察"
     lines=[f"**QQQ / SOXX 盘前预警｜{today}｜{title}｜{gap_band(q['gap'])}**",
            f"目标快照 美东 {cut:%H:%M} / 北京 {cut.tz_convert(BJ):%m/%d %H:%M}（不是正式开盘）",
            f"QQQ 盘前 {q['gap']:+.2f}%｜参考成交价 {q['last']:.2f}（{q['at']:%H:%M} ET分钟结束）｜昨收 {q['prior']:.2f}"]
     if s:
         lines.append(f"SOXX 盘前 {s['gap']:+.2f}%｜参考成交价 {s['last']:.2f}（{s['at']:%H:%M} ET分钟结束）｜昨收 {s['prior']:.2f}")
     else:lines.append("SOXX盘前行情缺失，不能判断共振。")
+    if spy:lines.append(f"SPY 盘前 {spy['gap']:+.2f}%｜参考 {spy['last']:.2f}（{spy['at']:%H:%M} ET），辅助观察")
+    lines.append(position_line(pos,q["gap"]))
     lines+=band_history(q["gap"])
-    lines.append("以上统计来自09:30正式开盘缺口，而非盘前预测。盘前涨跌可改变，不是进场信号；09:35、09:45、10:15复核实际开盘和SOXX。若实际缺口未达0.7%，不触发开盘监控。")
+    lines.append(extension_history(q["gap"]))
+    lines.append("以上统计来自09:30正式开盘缺口，而非盘前预测。盘前涨跌可改变，不是进场信号；09:35、09:45、10:00、10:15复核实际开盘和SOXX。若实际缺口未达0.7%，不触发开盘监控。")
     lines.append("经济数据/财报/关税只作背景；0DTE时间损耗、价差及跳空延续风险，待正式开盘确认。GitHub或免费行情可能延时，迟于开盘的盘前任务不发DC。")
     return "\n".join(lines)
 
-def core_message(today,cut,mins,q,s,delayed=False):
+def core_message(today,cut,mins,q,s,delayed=False,spy=None,pos=None):
     high=q["gap"]>0
-    title="🔴 高开回补｜偏空观察" if high else "🟢 低开回补｜偏多观察"
+    title="高开：砸盘 / 融涨" if high else "低开：拉升回补 / 下跌延续"
     lines=[f"**QQQ / SOXX 跳空监控｜{today}｜{title}｜{gap_band(q['gap'])}**",
            f"快照 美东 {cut:%H:%M} / 北京 {cut.tz_convert(BJ):%m/%d %H:%M}（已完成K线）",
            f"QQQ 缺口 {q['gap']:+.2f}%｜昨收 {q['prior']:.2f}｜开盘 {q['opening']:.2f}｜现参考 {q['last']:.2f}（较开盘 {q['change']:+.2f}%）",
@@ -301,13 +349,19 @@ def core_message(today,cut,mins,q,s,delayed=False):
         lines.append(f"SOXX 缺口 {s['gap']:+.2f}%｜昨收 {s['prior']:.2f}｜开盘 {s['opening']:.2f}｜现参考 {s['last']:.2f}（较开盘 {s['change']:+.2f}%）")
         lines.append(f"SOXX开盘5分区间 {s['lo']:.2f}–{s['hi']:.2f}")
     else: lines.append("SOXX行情缺失，未核实共振。")
+    if spy:lines.append(f"SPY 辅助观察：缺口 {spy['gap']:+.2f}%｜较开盘 {spy['change']:+.2f}%（不作为必需共振条件）")
+    lines.append(position_line(pos,q["gap"]))
     lines.append("**方向观察**｜"+("任务/行情延迟，本条仅复盘，不作为实时方向提示。" if delayed else direction(q,s,mins)))
-    lines+=band_history(q["gap"])
+    if mins in (5,45):
+        lines+=band_history(q["gap"])
+        lines.append(extension_history(q["gap"]))
+    hist=directional_history(q["gap"],mins)
+    if hist:lines.append(hist)
     if high:
-        lines.append(f"风险参考：开盘区间上沿 {q['hi']:.2f} 为反转无效观察位；突破不回落勿硬做空。")
+        lines.append(f"风险参考：开盘区间上沿 {q['hi']:.2f} 为反转无效观察位；突破不回落勿硬做空；融涨失效观察位为开盘区间下沿。")
     else:
-        lines.append(f"风险参考：开盘区间下沿 {q['lo']:.2f} 为反转无效观察位；跌破不收回勿硬做多。")
-    lines.append("样本期2023/12/26–2026/12/23，回补=盘中触及昨收，前高/前低为事后识别。10:15结束新反转入场观察；目标已触及不追；关注下一公布时间。")
+        lines.append(f"风险参考：开盘区间下沿 {q['lo']:.2f} 为反转无效观察位；跌破不收回勿硬做多；下跌延续失效观察位为开盘区间上沿。")
+    lines.append("样本期2023/12/26–2026/12/23，回补=盘中触及昨收，前高/前低为事后识别。10:15结束新方向入场观察；目标已触及不追；关注下一公布时间。")
     lines.append("⚠️ 仅标的价格研究（不是期权胜率，也不是订单）；0DTE时间损耗、宽价差、滑点和跳空扩大风险，先查实时报价。")
     return "\n".join(lines)
 
@@ -382,6 +436,15 @@ def self_test():
     assert "不是正式开盘" in msg and "31.7%" in msg and "不能判断共振" in msg
     assert "行情不完整" in direction(q,None,15)
     assert "放弃" in direction(mock(98,98.3,97.5,97.9),mock(97,97.3,96.5,96.8),45)
+    bull=mock(102,102.2,101.8,102.5); bs=mock(103,103.2,102.8,103.5)
+    assert "做多融涨候选" in direction(bull,bs,15)
+    assert "做多融涨候选" in direction(bull,bs,30)
+    assert "不追新仓" in direction(bull,bs,45)
+    assert "顺势目标已触及" in direction(mock(102,102.2,101.8,103.2),bs,15)
+    assert "做空延续候选" in direction(mock(98,98.2,97.8,97.5),mock(97,97.2,96.8,96.5),15)
+    assert "高位" in position_line(None,1.2)
+    assert "4/10" in position_line({20:-.5,60:-1.,252:-2.},1.2)
+    assert "回补12次" in directional_history(1.2,15)
     assert "仅复盘" in core_message(op.date(),cut,15,q,s,True)
     assert session(date(2026,12,25)) is None
     assert session(date(2026,12,24))[1].hour==13
@@ -414,10 +477,9 @@ def main():
             print(f"QQQ premarket {q['gap']:+.2f}% below threshold; no DC")
             if args.force_context:print(context_message(today,cut,previous_close))
             return
-        try:s=market_retry("SOXX",op,prev,cut,pre=True)
-        except Exception as e:print("SOXX premarket data incomplete",type(e).__name__);s=None
+        s,spy,pos=optional_context(op,prev,cut,q["prior"],pre=True)
         notify=args.notify and pd.Timestamp.now(tz=NY)<op
-        deliver(premarket_message(today,cut,q,s),notify)
+        deliver(premarket_message(today,cut,q,s,spy,pos),notify)
         ctx=context_message(today,cut,previous_close)
         deliver(ctx,notify and pd.Timestamp.now(tz=NY)<op)
         return
@@ -430,13 +492,13 @@ def main():
         print(f"QQQ gap {q['gap']:+.2f}%: below threshold; no Discord alert")
         if args.force_context:print(context_message(today,cut,previous_close))
         return
-    try:s=market_retry("SOXX",op,prev,cut)
-    except Exception as e:print("SOXX data incomplete",type(e).__name__);s=None
+    s,spy,pos=optional_context(op,prev,cut,q["prior"])
     # Only scheduled, timely, live date runs send. An old preview never sends.
     delayed=delayed or pd.Timestamp.now(tz=NY)>cut+pd.Timedelta(minutes=15)
-    deliver(core_message(today,cut,args.stage,q,s,delayed),args.notify and not delayed)
-    if args.stage in (5,45) or args.force_context:
+    deliver(core_message(today,cut,args.stage,q,s,delayed,spy,pos),args.notify and not delayed)
+    if args.stage in (5,30,45) or args.force_context:
         ctx=context_message(today,cut,previous_close)
         deliver(ctx,args.notify and not delayed and pd.Timestamp.now(tz=NY)<=cut+pd.Timedelta(minutes=15))
 
 if __name__=="__main__":main()
+
