@@ -37,6 +37,17 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python spx_calendar.py --mode self-test
+      - name: Chart dependencies
+        if: github.event.schedule == '17 7 * * 1-5' || github.event.schedule == '17 13 * * 1-5'
+        run: pip install 'matplotlib>=3.8,<4'
+        continue-on-error: true
+      - uses: actions/cache@v4
+        if: github.event.schedule == '17 7 * * 1-5' || github.event.schedule == '17 13 * * 1-5'
+        continue-on-error: true
+        with:
+          path: .qqq-cache/returns.json
+          key: qqq-event-v1-${{ github.run_id }}
+          restore-keys: qqq-event-v1-
       - name: Calendar or notification
         if: github.event_name == 'schedule' || inputs.mode != 'self-test'
         env:
