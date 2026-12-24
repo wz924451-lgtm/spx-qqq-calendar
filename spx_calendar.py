@@ -594,7 +594,7 @@ def main():
                 print('Daily charts failed:',type(err).__name__)
                 lines.append('部分日 K 图暂不可用，保留文字提醒。')
     if 'MONTH' in keys:
-        lines.append('📊 SPX 过去11个月末｜左图为全天相对开盘涨跌幅，右图为最后30分钟点数变化。虚线标记收盘前10分钟。')
+        lines.append('📊 SPX 过去11个月末｜左图为全天相对开盘涨跌幅，右图为最后30分钟点数变化。金色虚线标记收盘前10分钟，蓝色虚线标记收盘前5分钟（正常交易日15:55）。')
         if a.notify:
             try:
                 import spx_month_chart
