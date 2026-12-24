@@ -389,6 +389,8 @@ def run_backtest(args):
     if e.empty and he.empty and pe.empty: raise SystemExit('没有完整样本，检查CSV与交易日历。')
 
 def self_test():
+    import qqq_events as charts
+    charts.test(exchange_schedule(date(2026,1,1),date(2027,2,1)))
     me.self_test()
     sessions=exchange_schedule(date(2025,12,1),date(2028,1,31))
     windows=season_windows(sessions)
@@ -528,12 +530,21 @@ def main():
             for e in preholiday_windows(cal):
                 if today in (e['first_date'],e['last_date']): keys.update(('HOLIDAY',e['holiday']))
     if a.scope in ('all','macro-am','macro-pm'):
+        import qqq_events as charts
+        sessions=exchange_schedule(date(today.year-1,1,1),date(today.year+1,1,31))
         if today>macro.COVERAGE_END:
             print('WARNING: macro calendar expired; update official event dates.')
-        lines += [line.replace('QQQ主观察，SPX辅助','仅观察QQQ') for line in macro.macro_reminders(today,a.scope)]
-        for kind,dates in macro.DATES.items():
-            if today in dates and (a.scope=='all' or (kind=='FOMC')==(a.scope=='macro-pm')):
-                keys.add(kind)
+        if not a.date and a.scope in ('macro-am','macro-pm'):
+            charts.refresh(today)
+        for kind,event in charts.due(today,a.scope,sessions):
+            msg,png=charts.notice(kind,event,today,sessions)
+            print(msg)
+            if a.notify:
+                if png:
+                    charts.deliver(msg,png,kind,event,os.environ['DISCORD_WEBHOOK'],send_discord)
+                else:
+                    send_discord(msg)
+        if a.scope!='all' or not lines: return
     if not lines: print(f'{today}: 无日历事件'); return
     lines=notice+lines
     refs=published.notes(keys)
