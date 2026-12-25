@@ -572,6 +572,21 @@ def strategy_message(today,cut,stage,q,s,spy,ctx,delayed=False):
         if s:prices+=f"｜SOXX {s['lo']:.2f}–{s['hi']:.2f}"
     lines=[lead,action,info,prices]
     if detail:lines.append(detail)
+    # Only one relevant backtest fact; price movement is not option win rate.
+    if pre and tier==5:
+        lines.append("回测：十年35/43天振幅≥2%（81%）。")
+    elif pre and tier==4:
+        lines.append("回测：十年15/31天振幅≥2%（48%）。")
+    elif pre and tier==3:
+        lines.append("三星仅观察，不套用五星概率。")
+    elif "深度虚值双买" in action:
+        hits={5:"27/42（64%）",15:"23/42（55%）",30:"21/42（50%）"}
+        lines.append(f"回测：从该时点起60分钟任一方向≥1%：{hits[stage]}；非期权胜率。")
+    elif "单买" in action and tier==5 and stage in (15,30):
+        n={15:"48/126（38%）",30:"58/167（35%）"}
+        lines.append(f"回测：全部VIX>25日双突破，先走同向1%且未先反向0.5%：{n[stage]}。")
+    elif "单买" in action and tier==4:
+        lines.append("回测：四星日振幅≥2%为15/31（48%），非方向胜率。")
     if core and pre:
         lines.append(f"[事件来源]({core[0][1]})｜公布数值与预期需核对。")
     if ctx["errors"] or ctx["sec_ok"]<len(SEC_TICKERS):
