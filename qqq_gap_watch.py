@@ -510,6 +510,15 @@ def pending_macro(macros,cut):
         if (cut.hour,cut.minute)<=(h,mi):later.append(label)
     return later
 
+def deep_otm_candidate(tier,stage,q,s,pending,delayed):
+    # Optional research alert only: a five-star event, early completed snapshot,
+    # SOXX available, directional breakout still unconfirmed and neither opening
+    # gap-fill nor extension target already reached. Not an option-price signal.
+    if tier!=5 or stage not in (5,15,30) or s is None or pending or delayed:return False
+    observation=direction(q,s,stage) or ""
+    if not observation or "目标已触及" in observation or "候选" in observation:return False
+    return True
+
 def strategy_message(today,cut,stage,q,s,spy,ctx,delayed=False):
     pre=stage==0; v=ctx["vix"]
     has_event=bool(ctx["macros"] or ctx["chips"])
@@ -558,6 +567,9 @@ def strategy_message(today,cut,stage,q,s,spy,ctx,delayed=False):
         else:
             lines.append("方向观察：等待/不追单｜"+observation)
         lines.append("历史VIX>25单边：9:45 QQQ/SOXX双破5分区间同向触及1%为72/126，先到1%且未先逆向0.5%为48/126；不满足70%胜率，不作单边下单信号。")
+    if deep_otm_candidate(tier,stage,q,s,later,delayed):
+        lines.append("**备选观察：深度虚值双买（Call＋Put）**｜五星事件＋昨收VIX>25＋跳空≥1%，早盘方向尚待确认，且回补/延续目标未触及。单腿方向确认时优先单买，不同时提示两套入场。")
+        lines.append("这只提示大波动环境，未回测深虚合约实际收益。参考上方±1%/±2%价格范围核对两侧行权价、买一卖一及两腿合计权利金；到期盈亏平衡=Call行权价+总权利金、Put行权价−总权利金。两腿可能全部归零，不设未经验证的行权价或收益承诺。")
     lines.append("计划公布时间≠确认结果；请核对实际数据、市场预期及利率反应。0DTE单腿Call或Put仍可能全损；高VIX可能已计入权利金。本提示非交易指令，未验证期权收益；无三角信号。")
     return "\n".join(lines)
 
@@ -591,9 +603,19 @@ def event_self_test():
     assert "单买 PUT 候选" not in strategy_message(ct.date(),ct,15,bear,bear,None,ctx,True)
     assert "单买 PUT 候选" not in strategy_message(ct.date(),ct,45,bear,bear,None,ctx)
     assert "单买 CALL 候选" not in strategy_message(ct.date(),ct,5,bull,bull,None,ctx)
+    assert "深度虚值双买" in strategy_message(ct.date(),ct,5,q,q,None,ctx)
+    assert "深度虚值双买" in strategy_message(ct.date(),ct,15,q,q,None,ctx)
+    assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,bull,bull,None,ctx)
+    assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,q,None,None,ctx)
+    assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,q,q,None,ctx,True)
+    assert "深度虚值双买" not in strategy_message(ct.date(),ct,45,q,q,None,ctx)
+    reached=dict(q,low=99.9)
+    assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,reached,q,None,ctx)
+    assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,q,q,None,dict(ctx,vix=24))
     ctx["macros"]=[("14:00 ET FOMC决议","https://www.federalreserve.gov/")]
     msg=strategy_message(ct.date(),ct,15,q,None,None,ctx)
     assert "公布前不标记入场候选" in msg and "方向观察：" not in msg
+    assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,q,q,None,ctx)
     assert "10:15观察截止" in strategy_message(ct.date(),ct,45,q,None,None,ctx)
     print("Event/VIX self-test passed (synthetic, no Discord send)")
 
