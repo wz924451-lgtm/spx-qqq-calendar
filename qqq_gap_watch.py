@@ -540,7 +540,7 @@ def strategy_message(today,cut,stage,q,s,spy,ctx,delayed=False):
     if later:
         lines.append("⚠️ 尚未到计划公布时间："+ "；".join(later)+"。公布前不标记入场候选；FOMC按原下午日历提醒。")
     if pre:
-        lines.append("09:35到10:00为重点观察窗口，盘前只预警；等正式开盘复核，不根据新闻或VIX直接下单。")
+        lines.append("09:35到10:00为重点观察窗口，盘前只预警；本策略只观察单买Call或Put，方向未确认不入场。")
     elif delayed:
         lines.append("任务或行情延迟：仅复盘，不作为实时提示。")
     elif stage==45:
@@ -548,11 +548,17 @@ def strategy_message(today,cut,stage,q,s,spy,ctx,delayed=False):
     elif tier<4 or later:
         lines.append("仅观察，未满足策略条件/数据尚待公布。")
     elif stage==5:
-        lines.append("开盘5分钟形成区间；优先观察9:35–10:00的双向波动机会，实际双买仍需核对权利金、价差与风险。")
+        lines.append("开盘5分钟形成区间；等9:45/10:00双标的确认后才提示单买Call或Put，未确认不进场。")
     else:
-        lines.append("方向观察："+str(direction(q,s,stage) or "未达缺口门槛，暂不判断。"))
+        observation=str(direction(q,s,stage) or "未达缺口门槛，暂不判断。")
+        if observation.startswith("做多") and "候选" in observation:
+            lines.append("**方向观察：单买 CALL 候选（偏多）**｜"+observation)
+        elif observation.startswith("做空") and "候选" in observation:
+            lines.append("**方向观察：单买 PUT 候选（偏空）**｜"+observation)
+        else:
+            lines.append("方向观察：等待/不追单｜"+observation)
         lines.append("历史VIX>25单边：9:45 QQQ/SOXX双破5分区间同向触及1%为72/126，先到1%且未先逆向0.5%为48/126；不满足70%胜率，不作单边下单信号。")
-    lines.append("计划公布时间≠确认结果；请核对实际数据、市场预期及利率反应。0DTE双买仍可能全损；高VIX可能已计入权利金。本提示非交易指令，未验证期权收益；无三角信号。")
+    lines.append("计划公布时间≠确认结果；请核对实际数据、市场预期及利率反应。0DTE单腿Call或Put仍可能全损；高VIX可能已计入权利金。本提示非交易指令，未验证期权收益；无三角信号。")
     return "\n".join(lines)
 
 def event_self_test():
@@ -572,6 +578,19 @@ def event_self_test():
     ctx=dict(vix=25.5,vix_source="test",macros=[("08:30 ET CPI通胀","https://www.bls.gov/")],chips=[],errors=[],sec_ok=len(SEC_TICKERS))
     msg=strategy_message(ct.date(),ct,15,q,None,None,ctx)
     assert "★★★★★" in msg and "35天振幅≥2%" in msg and "48/126" in msg
+    # Both confirmed directions, including no-signal, already-hit and late cases.
+    bull=dict(prior=100,opening=101.2,gap=1.2,last=101.7,change=.494,low=100.9,high=101.8,hi=101.4,lo=101.0)
+    bear=dict(prior=100,opening=101.2,gap=1.2,last=100.7,change=-.494,low=100.6,high=101.4,hi=101.4,lo=101.0)
+    low_bull=dict(prior=100,opening=98.8,gap=-1.2,last=99.3,change=.506,low=98.6,high=99.4,hi=99.0,lo=98.6)
+    low_bear=dict(prior=100,opening=98.8,gap=-1.2,last=98.3,change=-.506,low=98.2,high=99.0,hi=99.0,lo=98.6)
+    for example,label,other in [(bull,"CALL","PUT"),(bear,"PUT","CALL"),(low_bull,"CALL","PUT"),(low_bear,"PUT","CALL")]:
+        m=strategy_message(ct.date(),ct,15,example,example,None,ctx)
+        assert f"单买 {label} 候选" in m and f"单买 {other} 候选" not in m
+        assert "双买" not in m
+    assert "单买 CALL 候选" not in strategy_message(ct.date(),ct,15,bull,None,None,ctx)
+    assert "单买 PUT 候选" not in strategy_message(ct.date(),ct,15,bear,bear,None,ctx,True)
+    assert "单买 PUT 候选" not in strategy_message(ct.date(),ct,45,bear,bear,None,ctx)
+    assert "单买 CALL 候选" not in strategy_message(ct.date(),ct,5,bull,bull,None,ctx)
     ctx["macros"]=[("14:00 ET FOMC决议","https://www.federalreserve.gov/")]
     msg=strategy_message(ct.date(),ct,15,q,None,None,ctx)
     assert "公布前不标记入场候选" in msg and "方向观察：" not in msg
