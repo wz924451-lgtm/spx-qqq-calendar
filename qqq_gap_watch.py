@@ -521,57 +521,67 @@ def deep_otm_candidate(tier,stage,q,s,pending,delayed):
 
 def strategy_message(today,cut,stage,q,s,spy,ctx,delayed=False):
     pre=stage==0; v=ctx["vix"]
-    has_event=bool(ctx["macros"] or ctx["chips"])
-    tier=event_tier(q["gap"],v,has_event)
-    title={5:"★★★★★ 重点大波动观察",4:"★★★★ 事件跳空观察",3:"★★★ 仅观察",1:"★ 事件日低波动观察",0:"无信号"}[tier]
-    mode="盘前估算，非正式开盘" if pre else "已完成K线"
-    lines=[f"**QQQ 事件/数据策略｜{today}｜{title}**",
-           f"美东 {cut:%H:%M} / 北京 {cut.tz_convert(BJ):%m/%d %H:%M}｜{mode}",
-           f"昨收VIX {v:.2f}（{ctx['vix_source']}）｜QQQ {'盘前涨跌' if pre else '开盘跳空'} {q['gap']:+.2f}%｜参考价 {q['last']:.2f}" if v is not None else "昨收VIX未知，不做方向判断。"]
-    for t,u in (ctx["macros"]+ctx["chips"])[:6]:lines.append(f"• {safe_text(t,140)} [来源]({u})")
-    if ctx["errors"]:lines.append("日历缺项："+"、".join(ctx["errors"]))
-    if ctx["sec_ok"]<len(SEC_TICKERS):lines.append(f"SEC披露核对覆盖{ctx['sec_ok']}/{len(SEC_TICKERS)}，未匹配不等于无财报。")
-    if s:
-        lines.append(f"SOXX {'盘前涨跌' if pre else '开盘跳空'} {s['gap']:+.2f}%｜参考价 {s['last']:.2f}"+("" if pre else f"｜较开盘{s['change']:+.2f}%"))
-    else:lines.append("SOXX行情未完整取得，不确认单边方向。")
-    if spy:lines.append(f"SPY辅助：{spy['gap']:+.2f}%")
-    if not pre:
-        lines.append(f"QQQ开盘5分区间 {q['lo']:.2f}–{q['hi']:.2f}｜昨收 {q['prior']:.2f}")
-        lines.append(f"从参考价计算的±1%观察位 {q['last']*.99:.2f}/{q['last']*1.01:.2f}，±2% {q['last']*.98:.2f}/{q['last']*1.02:.2f}（不是保证触及或订单）。")
-    if tier==5:
-        lines.append("十年重大事件＋绝对跳空≥1%＋昨收VIX>25：43天中35天振幅≥2%（81.4%），25天≥3%（58.1%）。42个完整分钟日中9:35之后60分钟双向任一侧触及1%共27/42；至收盘37/42。")
-    elif tier==4:
-        lines.append("十年重大事件＋绝对跳空≥1%＋昨收VIX≥20：33/74天全天振幅>3%（44.6%）；VIX<20为2/56（3.6%）。")
-    elif tier==3:
-        lines.append("VIX高或中等跳空仅观察：事件＋绝对跳空≥0.7%＋VIX≥20历史41/110天振幅>3%；不套用≥1%五星概率。")
-    elif tier==1:lines.append("未达波动筛选门槛；不标记入场候选。")
+    core=ctx["macros"]+ctx["chips"]
+    tier=event_tier(q["gap"],v,bool(core))
+    stars="★"*tier if tier else "无评级"
     later=pending_macro(ctx["macros"],cut)
-    if later:
-        lines.append("⚠️ 尚未到计划公布时间："+ "；".join(later)+"。公布前不标记入场候选；FOMC按原下午日历提醒。")
-    if pre:
-        lines.append("09:35到10:00为重点观察窗口，盘前只预警；本策略只观察单买Call或Put，方向未确认不入场。")
-    elif delayed:
-        lines.append("任务或行情延迟：仅复盘，不作为实时提示。")
+    event="；".join(safe_text(t,55) for t,_ in core[:3]) or "无已核实核心事件"
+    if len(core)>3:event+=" 等"
+    vix=f"{v:.2f}" if v is not None else "缺失"
+    lead=f"**{stars} QQQ｜北京 {cut.tz_convert(BJ):%m/%d %H:%M}（{'盘前' if pre else str(stage)+'分'}）**"
+    info=f"{event}｜昨VIX {vix}｜{'盘前' if pre else '开盘'} {q['gap']:+.2f}%"
+    action="**观望**"; detail=""
+    if delayed:
+        action="**仅复盘：行情/任务延迟**"
+    elif pre:
+        action="**盘前预警：等正式开盘**"
+        if tier<3:detail="波动条件不足；不提示入场。"
+        elif later:detail="数据还没公布，等实际结果。"
+        else:detail="9:45/10:00确认方向，先核对数据结果。"
     elif stage==45:
-        lines.append("10:15观察截止，不追新仓。")
+        action="**结束观察，不追新仓**"
+        if (q["gap"]>0 and q["low"]<=q["prior"]) or (q["gap"]<0 and q["high"]>=q["prior"]):detail="已触昨收回补位。"
     elif tier<4 or later:
-        lines.append("仅观察，未满足策略条件/数据尚待公布。")
-    elif stage==5:
-        lines.append("开盘5分钟形成区间；等9:45/10:00双标的确认后才提示单买Call或Put，未确认不进场。")
+        detail="条件不足。" if not later else "数据还没到公布时间。"
     else:
-        observation=str(direction(q,s,stage) or "未达缺口门槛，暂不判断。")
+        observation=direction(q,s,stage) or ""
         if observation.startswith("做多") and "候选" in observation:
-            lines.append("**方向观察：单买 CALL 候选（偏多）**｜"+observation)
+            action="**单买 CALL 候选（偏多）**"
+            target=q["opening"]*1.01 if q["gap"]>0 else q["prior"]
+            detail=f"双破高｜目标观察 {target:.2f}｜失效：QQQ跌回{safenum(q['hi'])}或SOXX跌回{safenum(s['hi'])}。"
         elif observation.startswith("做空") and "候选" in observation:
-            lines.append("**方向观察：单买 PUT 候选（偏空）**｜"+observation)
+            action="**单买 PUT 候选（偏空）**"
+            target=q["prior"] if q["gap"]>0 else q["opening"]*.99
+            detail=f"双破低｜目标观察 {target:.2f}｜失效：QQQ涨回{safenum(q['lo'])}或SOXX涨回{safenum(s['lo'])}。"
+        elif deep_otm_candidate(tier,stage,q,s,later,delayed):
+            action="**深度虚值双买备选（未验证）**"
+            detail=f"方向未确认；参考±1%：{q['last']*.99:.2f}/{q['last']*1.01:.2f}。先看两腿报价，勿盲买。"
+        elif "目标已触及" in observation:
+            action="**目标已达，不追单**"
+            detail="已触回补或顺势1%目标。"
+        elif s is None:
+            detail="SOXX行情缺失，不确认方向。"
+        elif stage==5:
+            detail="等9:45/10:00双突破。"
         else:
-            lines.append("方向观察：等待/不追单｜"+observation)
-        lines.append("历史VIX>25单边：9:45 QQQ/SOXX双破5分区间同向触及1%为72/126，先到1%且未先逆向0.5%为48/126；不满足70%胜率，不作单边下单信号。")
-    if deep_otm_candidate(tier,stage,q,s,later,delayed):
-        lines.append("**备选观察：深度虚值双买（Call＋Put）**｜五星事件＋昨收VIX>25＋跳空≥1%，早盘方向尚待确认，且回补/延续目标未触及。单腿方向确认时优先单买，不同时提示两套入场。")
-        lines.append("这只提示大波动环境，未回测深虚合约实际收益。参考上方±1%/±2%价格范围核对两侧行权价、买一卖一及两腿合计权利金；到期盈亏平衡=Call行权价+总权利金、Put行权价−总权利金。两腿可能全部归零，不设未经验证的行权价或收益承诺。")
-    lines.append("计划公布时间≠确认结果；请核对实际数据、市场预期及利率反应。0DTE单腿Call或Put仍可能全损；高VIX可能已计入权利金。本提示非交易指令，未验证期权收益；无三角信号。")
+            detail="QQQ/SOXX未同步突破，继续等待。"
+    prices=f"QQQ {q['last']:.2f}"
+    if s:prices+=f"｜SOXX {s['last']:.2f}"
+    if not pre:
+        prices+=f"｜QQQ开盘区间 {q['lo']:.2f}–{q['hi']:.2f}"
+        if s:prices+=f"｜SOXX {s['lo']:.2f}–{s['hi']:.2f}"
+    lines=[lead,action,info,prices]
+    if detail:lines.append(detail)
+    if core and pre:
+        lines.append(f"[事件来源]({core[0][1]})｜公布数值与预期需核对。")
+    if ctx["errors"] or ctx["sec_ok"]<len(SEC_TICKERS):
+        lines.append("部分事件源缺失，勿据此认定无其他事件。")
+    if "候选" in action or "备选" in action:
+        lines.append("仅观察，非下单信号；0DTE可能全损。")
     return "\n".join(lines)
+
+def safenum(v):
+    return f"{v:.2f}"
 
 def event_self_test():
     assert event_tier(1.0,25.01,True)==5
@@ -589,8 +599,7 @@ def event_self_test():
     q=dict(prior=100,opening=101.2,gap=1.2,last=101.1,change=-.1,low=100.9,high=101.4,hi=101.4,lo=101.0)
     ctx=dict(vix=25.5,vix_source="test",macros=[("08:30 ET CPI通胀","https://www.bls.gov/")],chips=[],errors=[],sec_ok=len(SEC_TICKERS))
     msg=strategy_message(ct.date(),ct,15,q,None,None,ctx)
-    assert "★★★★★" in msg and "35天振幅≥2%" in msg and "48/126" in msg
-    # Both confirmed directions, including no-signal, already-hit and late cases.
+    assert "★★★★★" in msg and "SOXX行情缺失" in msg and len(msg)<350
     bull=dict(prior=100,opening=101.2,gap=1.2,last=101.7,change=.494,low=100.9,high=101.8,hi=101.4,lo=101.0)
     bear=dict(prior=100,opening=101.2,gap=1.2,last=100.7,change=-.494,low=100.6,high=101.4,hi=101.4,lo=101.0)
     low_bull=dict(prior=100,opening=98.8,gap=-1.2,last=99.3,change=.506,low=98.6,high=99.4,hi=99.0,lo=98.6)
@@ -598,7 +607,7 @@ def event_self_test():
     for example,label,other in [(bull,"CALL","PUT"),(bear,"PUT","CALL"),(low_bull,"CALL","PUT"),(low_bear,"PUT","CALL")]:
         m=strategy_message(ct.date(),ct,15,example,example,None,ctx)
         assert f"单买 {label} 候选" in m and f"单买 {other} 候选" not in m
-        assert "双买" not in m
+        assert "双买" not in m and "失效" in m and len(m)<350
     assert "单买 CALL 候选" not in strategy_message(ct.date(),ct,15,bull,None,None,ctx)
     assert "单买 PUT 候选" not in strategy_message(ct.date(),ct,15,bear,bear,None,ctx,True)
     assert "单买 PUT 候选" not in strategy_message(ct.date(),ct,45,bear,bear,None,ctx)
@@ -611,13 +620,14 @@ def event_self_test():
     assert "深度虚值双买" not in strategy_message(ct.date(),ct,45,q,q,None,ctx)
     reached=dict(q,low=99.9)
     assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,reached,q,None,ctx)
+    assert "目标已达" in strategy_message(ct.date(),ct,15,reached,q,None,ctx)
     assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,q,q,None,dict(ctx,vix=24))
     ctx["macros"]=[("14:00 ET FOMC决议","https://www.federalreserve.gov/")]
     msg=strategy_message(ct.date(),ct,15,q,None,None,ctx)
-    assert "公布前不标记入场候选" in msg and "方向观察：" not in msg
+    assert "数据还没到公布时间" in msg and "单买" not in msg
     assert "深度虚值双买" not in strategy_message(ct.date(),ct,15,q,q,None,ctx)
-    assert "10:15观察截止" in strategy_message(ct.date(),ct,45,q,None,None,ctx)
-    print("Event/VIX self-test passed (synthetic, no Discord send)")
+    assert "结束观察" in strategy_message(ct.date(),ct,45,q,None,None,ctx)
+    print("Concise Event/VIX self-test passed (synthetic, no Discord send)")
 
 def main():
     a=argparse.ArgumentParser()
@@ -658,9 +668,8 @@ def main():
     timely=(pd.Timestamp.now(tz=NY)<op if pre else not delayed)
     notify=args.notify and eligible and timely
     deliver(strategy_message(today,cut,args.stage,q,s,spy,ctx,delayed),notify)
-    if pre or args.stage==5 or args.force_context:
-        detail=context_message(today,cut,previous_close)
-        still_timely=(pd.Timestamp.now(tz=NY)<op if pre else pd.Timestamp.now(tz=NY)<=cut+pd.Timedelta(minutes=15))
-        deliver(detail,notify and still_timely)
+    # Long news coverage is available only in manual preview logs; no duplicate DC.
+    if args.force_context:
+        deliver(context_message(today,cut,previous_close),False)
 
 if __name__=="__main__":main()
