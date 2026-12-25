@@ -452,6 +452,132 @@ def self_test():
     assert all(len(x)<=1800 for x in split_message(("a"*1500+"\n")*5))
     print("QQQ/SOXX gap-watch self-test passed (synthetic, no Discord send)")
 
+
+# Event-only strategy: prior VIX close, verified event date and observed opening gap.
+# Backtest 2017–2026 through Dec 24; intraday samples exclude incomplete bar windows.
+CORE_MACRO=("非农就业","CPI","PPI","PCE","GDP","FOMC")
+CORE_CHIPS=("NVDA","AMD","AVGO","MU")
+
+def previous_vix(prev):
+    try:
+        d=chart("^VIX","1d","10d")
+        x=d[d.index.date==prev]
+        if len(x)==1 and valid_price(x.close.iloc[0]):
+            return round(float(x.close.iloc[0]),2),"Yahoo ^VIX"
+    except Exception:
+        pass
+    try:
+        url="https://fred.stlouisfed.org/graph/fredgraph.csv?"+urlencode(dict(id="VIXCLS",cosd=prev.isoformat(),coed=prev.isoformat()))
+        d=pd.read_csv(io.BytesIO(get(url,timeout=8)))
+        x=d.loc[pd.to_datetime(d.iloc[:,0],errors="coerce").dt.date==prev,"VIXCLS"]
+        v=pd.to_numeric(x,errors="coerce")
+        if len(v)==1 and valid_price(v.iloc[0]):return round(float(v.iloc[0]),2),"FRED VIXCLS"
+    except Exception:
+        pass
+    return None,"前一交易日VIX缺失"
+
+def event_inputs(today,cut,prev,previous_close):
+    # Dates are from official calendars; scheduled releases are not claims of actual results.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        cal=pool.submit(economic,today,cut)
+        vix=pool.submit(previous_vix,prev)
+        reports=pool.submit(earnings,previous_close,cut)
+        events,errors=cal.result();v,source=vix.result();filings,sec_ok=reports.result()
+    macros=[x for x in events if any(k in x[0] for k in CORE_MACRO)]
+    # D1 only: actual earnings-related Item 2.02 after prior session close and before snapshot.
+    chips=[x for x in filings if x[0].split()[0] in CORE_CHIPS]
+    return dict(events=events,macros=macros,chips=chips,filings=filings,errors=errors,sec_ok=sec_ok,vix=v,vix_source=source)
+
+def event_tier(gap,vix,has_event):
+    if not has_event or vix is None:return 0
+    a=abs(gap)
+    if vix>25 and a>=1:return 5
+    if vix>=20 and a>=1:return 4
+    if vix>=20 and a>=.7:return 3
+    if vix>25:return 3
+    return 1
+
+def pending_macro(macros,cut):
+    later=[]
+    for label,_ in macros:
+        m=re.search(r"\b(\d{1,2}):(\d{2})\s*(AM|PM)?",label,re.I)
+        if not m:
+            later.append(label);continue
+        h=int(m[1]);mi=int(m[2]);ap=(m[3] or "").upper()
+        if ap:h=h%12+(12 if ap=="PM" else 0)
+        if not (0<=h<=23 and 0<=mi<=59):
+            later.append(label);continue
+        if (cut.hour,cut.minute)<=(h,mi):later.append(label)
+    return later
+
+def strategy_message(today,cut,stage,q,s,spy,ctx,delayed=False):
+    pre=stage==0; v=ctx["vix"]
+    has_event=bool(ctx["macros"] or ctx["chips"])
+    tier=event_tier(q["gap"],v,has_event)
+    title={5:"★★★★★ 重点大波动观察",4:"★★★★ 事件跳空观察",3:"★★★ 仅观察",1:"★ 事件日低波动观察",0:"无信号"}[tier]
+    mode="盘前估算，非正式开盘" if pre else "已完成K线"
+    lines=[f"**QQQ 事件/数据策略｜{today}｜{title}**",
+           f"美东 {cut:%H:%M} / 北京 {cut.tz_convert(BJ):%m/%d %H:%M}｜{mode}",
+           f"昨收VIX {v:.2f}（{ctx['vix_source']}）｜QQQ {'盘前涨跌' if pre else '开盘跳空'} {q['gap']:+.2f}%｜参考价 {q['last']:.2f}" if v is not None else "昨收VIX未知，不做方向判断。"]
+    for t,u in (ctx["macros"]+ctx["chips"])[:6]:lines.append(f"• {safe_text(t,140)} [来源]({u})")
+    if ctx["errors"]:lines.append("日历缺项："+"、".join(ctx["errors"]))
+    if ctx["sec_ok"]<len(SEC_TICKERS):lines.append(f"SEC披露核对覆盖{ctx['sec_ok']}/{len(SEC_TICKERS)}，未匹配不等于无财报。")
+    if s:
+        lines.append(f"SOXX {'盘前涨跌' if pre else '开盘跳空'} {s['gap']:+.2f}%｜参考价 {s['last']:.2f}"+("" if pre else f"｜较开盘{s['change']:+.2f}%"))
+    else:lines.append("SOXX行情未完整取得，不确认单边方向。")
+    if spy:lines.append(f"SPY辅助：{spy['gap']:+.2f}%")
+    if not pre:
+        lines.append(f"QQQ开盘5分区间 {q['lo']:.2f}–{q['hi']:.2f}｜昨收 {q['prior']:.2f}")
+        lines.append(f"从参考价计算的±1%观察位 {q['last']*.99:.2f}/{q['last']*1.01:.2f}，±2% {q['last']*.98:.2f}/{q['last']*1.02:.2f}（不是保证触及或订单）。")
+    if tier==5:
+        lines.append("十年重大事件＋绝对跳空≥1%＋昨收VIX>25：43天中35天振幅≥2%（81.4%），25天≥3%（58.1%）。42个完整分钟日中9:35之后60分钟双向任一侧触及1%共27/42；至收盘37/42。")
+    elif tier==4:
+        lines.append("十年重大事件＋绝对跳空≥1%＋昨收VIX≥20：33/74天全天振幅>3%（44.6%）；VIX<20为2/56（3.6%）。")
+    elif tier==3:
+        lines.append("VIX高或中等跳空仅观察：事件＋绝对跳空≥0.7%＋VIX≥20历史41/110天振幅>3%；不套用≥1%五星概率。")
+    elif tier==1:lines.append("未达波动筛选门槛；不标记入场候选。")
+    later=pending_macro(ctx["macros"],cut)
+    if later:
+        lines.append("⚠️ 尚未到计划公布时间："+ "；".join(later)+"。公布前不标记入场候选；FOMC按原下午日历提醒。")
+    if pre:
+        lines.append("09:35到10:00为重点观察窗口，盘前只预警；等正式开盘复核，不根据新闻或VIX直接下单。")
+    elif delayed:
+        lines.append("任务或行情延迟：仅复盘，不作为实时提示。")
+    elif stage==45:
+        lines.append("10:15观察截止，不追新仓。")
+    elif tier<4 or later:
+        lines.append("仅观察，未满足策略条件/数据尚待公布。")
+    elif stage==5:
+        lines.append("开盘5分钟形成区间；优先观察9:35–10:00的双向波动机会，实际双买仍需核对权利金、价差与风险。")
+    else:
+        lines.append("方向观察："+str(direction(q,s,stage) or "未达缺口门槛，暂不判断。"))
+        lines.append("历史VIX>25单边：9:45 QQQ/SOXX双破5分区间同向触及1%为72/126，先到1%且未先逆向0.5%为48/126；不满足70%胜率，不作单边下单信号。")
+    lines.append("计划公布时间≠确认结果；请核对实际数据、市场预期及利率反应。0DTE双买仍可能全损；高VIX可能已计入权利金。本提示非交易指令，未验证期权收益；无三角信号。")
+    return "\n".join(lines)
+
+def event_self_test():
+    assert event_tier(1.0,25.01,True)==5
+    assert event_tier(-1.0,25,True)==4
+    assert event_tier(1.2,20,True)==4
+    assert event_tier(.7,20,True)==3
+    assert event_tier(.2,26,True)==3
+    assert event_tier(1.2,19.9,True)==1
+    assert event_tier(2,40,False)==0
+    assert event_tier(2,None,True)==0
+    ct=pd.Timestamp("2026-12-23 09:45",tz=NY)
+    assert pending_macro([("14:00 ET FOMC决议","x")],ct)
+    assert not pending_macro([("08:30 AM ET CPI通胀","x")],ct)
+    assert pending_macro([("10:00 AM ET CPI通胀","x")],ct)
+    q=dict(prior=100,opening=101.2,gap=1.2,last=101.1,change=-.1,low=100.9,high=101.4,hi=101.4,lo=101.0)
+    ctx=dict(vix=25.5,vix_source="test",macros=[("08:30 ET CPI通胀","https://www.bls.gov/")],chips=[],errors=[],sec_ok=len(SEC_TICKERS))
+    msg=strategy_message(ct.date(),ct,15,q,None,None,ctx)
+    assert "★★★★★" in msg and "35天振幅≥2%" in msg and "48/126" in msg
+    ctx["macros"]=[("14:00 ET FOMC决议","https://www.federalreserve.gov/")]
+    msg=strategy_message(ct.date(),ct,15,q,None,None,ctx)
+    assert "公布前不标记入场候选" in msg and "方向观察：" not in msg
+    assert "10:15观察截止" in strategy_message(ct.date(),ct,45,q,None,None,ctx)
+    print("Event/VIX self-test passed (synthetic, no Discord send)")
+
 def main():
     a=argparse.ArgumentParser()
     a.add_argument("--stage",type=int,choices=WINDOWS,default=5)
@@ -460,7 +586,7 @@ def main():
     a.add_argument("--date",type=date.fromisoformat,help="historical preview, never notify")
     a.add_argument("--force-context",action="store_true",help="preview sources on a non-gap date; no notification")
     args=a.parse_args()
-    if args.self_test: self_test();return
+    if args.self_test: self_test();event_self_test();return
     now=pd.Timestamp.now(tz=NY); today=args.date or now.date()
     info=session(today)
     if info is None:print("Exchange closed; no gap notification");return
@@ -469,36 +595,31 @@ def main():
     cut=op-pd.Timedelta(minutes=5) if pre else op+pd.Timedelta(minutes=args.stage)
     if cut>close or now<cut:print("Not yet a completed observation window");return
     if args.notify and (args.date or args.force_context):raise SystemExit("Preview must not send Discord")
-    if pre:
-        if args.notify and now>=op:print("Premarket schedule late: after open, no DC");return
-        try:q=market_retry("QQQ",op,prev,cut,pre=True)
-        except Exception as e:print("QQQ premarket data missing or stale; skip alert",type(e).__name__);return
-        if not gap_band(q["gap"]):
-            print(f"QQQ premarket {q['gap']:+.2f}% below threshold; no DC")
-            if args.force_context:print(context_message(today,cut,previous_close))
-            return
-        s,spy,pos=optional_context(op,prev,cut,q["prior"],pre=True)
-        notify=args.notify and pd.Timestamp.now(tz=NY)<op
-        deliver(premarket_message(today,cut,q,s,spy,pos),notify)
-        ctx=context_message(today,cut,previous_close)
-        deliver(ctx,notify and pd.Timestamp.now(tz=NY)<op)
-        return
-    # Avoid old scheduled jobs waking hours later: logs only.
-    delayed=now>cut+pd.Timedelta(minutes=15)
-    try: q=market_retry("QQQ",op,prev,cut)
+    if pre and args.notify and now>=op:
+        print("Premarket schedule late: after open, no DC");return
+    delayed=(not pre and now>cut+pd.Timedelta(minutes=15))
+    if delayed and args.notify:
+        print("Late scheduled job; no Discord");return
+    try:q=market_retry("QQQ",op,prev,cut,pre=pre)
     except Exception as e:
         print("QQQ market data missing or stale; skip alert",type(e).__name__);return
-    if direction(q,None,args.stage) is None:
-        print(f"QQQ gap {q['gap']:+.2f}%: below threshold; no Discord alert")
-        if args.force_context:print(context_message(today,cut,previous_close))
-        return
-    s,spy,pos=optional_context(op,prev,cut,q["prior"])
-    # Only scheduled, timely, live date runs send. An old preview never sends.
-    delayed=delayed or pd.Timestamp.now(tz=NY)>cut+pd.Timedelta(minutes=15)
-    deliver(core_message(today,cut,args.stage,q,s,delayed,spy,pos),args.notify and not delayed)
-    if args.stage in (5,30,45) or args.force_context:
-        ctx=context_message(today,cut,previous_close)
-        deliver(ctx,args.notify and not delayed and pd.Timestamp.now(tz=NY)<=cut+pd.Timedelta(minutes=15))
+    ctx=event_inputs(today,cut,prev,previous_close)
+    core=bool(ctx["macros"] or ctx["chips"])
+    tier=event_tier(q["gap"],ctx["vix"],core)
+    print(f"Event-only gate: core={core}, prev_VIX={ctx['vix']}, gap={q['gap']:+.2f}%, tier={tier}")
+    # Event-only: no generic gap alert. A low-tier scheduled core event is an
+    # informational premarket alert only. Previous calendar jobs remain untouched.
+    eligible=core and (tier>=3 or pre)
+    if not eligible and not args.force_context:
+        print("No qualifying event strategy alert; existing calendar unaffected");return
+    s,spy,_=optional_context(op,prev,cut,q["prior"],pre=pre)
+    delayed=delayed or (not pre and pd.Timestamp.now(tz=NY)>cut+pd.Timedelta(minutes=15))
+    timely=(pd.Timestamp.now(tz=NY)<op if pre else not delayed)
+    notify=args.notify and eligible and timely
+    deliver(strategy_message(today,cut,args.stage,q,s,spy,ctx,delayed),notify)
+    if pre or args.stage==5 or args.force_context:
+        detail=context_message(today,cut,previous_close)
+        still_timely=(pd.Timestamp.now(tz=NY)<op if pre else pd.Timestamp.now(tz=NY)<=cut+pd.Timedelta(minutes=15))
+        deliver(detail,notify and still_timely)
 
 if __name__=="__main__":main()
-
