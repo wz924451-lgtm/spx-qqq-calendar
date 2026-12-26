@@ -116,6 +116,28 @@ jobs:
                   down=[100*(min(raw[d.index[j]].loc[385:].low.min(),d.low.iloc[j+1:j+h+1].min())/price-1) for j,price in zip(k,p)]
                   commonrows.append(dict(hold=h,day=delay+1,n=len(ret),up=int((ret>0).sum()),avg=round(ret.mean(),4),median=round(np.median(ret),4),avg_low=round(np.mean(down),4),worst_low=round(min(down),4),baseline_up=round(100*(allret>0).mean(),2),baseline_avg=round(allret.mean(),4),baseline_n=len(allret)))
           print('COMMON_JSON',json.dumps(commonrows))
+          risk=[]
+          extremes=[]
+          for h in [5,10,20,40,60]:
+              cohort=[i for i in inds if i+4+h<len(d)]
+              for delay in [0,2]:
+                  records=[]
+                  for i in cohort:
+                      k=i+delay; dt=d.index[k]; p=float(f.entry.iloc[k])
+                      later=d.iloc[k+1:k+h+1]
+                      g=(later.open/d.close.shift(1).iloc[k+1:k+h+1]-1)*100
+                      ret=100*(d.close.iloc[k+h]/p-1)
+                      lo=100*(min(raw[dt].loc[385:].low.min(),later.low.min())/p-1)
+                      og=100*(later.open.iloc[0]/p-1)
+                      records.append(dict(signal=str(d.index[i].date()),entry=str(dt.date()),ret=ret,low=lo,first_open=og,gap=float(g.min()),gapdate=str(g.idxmin().date()),opening_worst=float((later.open/p-1).min()*100)))
+                  v=pd.DataFrame(records)
+                  pos=v[v.ret>0].ret;neg=v[v.ret<0].ret
+                  risk.append(dict(day=delay+1,hold=h,n=len(v),wins=len(pos),losses=len(neg),avg_win=round(pos.mean(),3),avg_loss=round(neg.mean(),3),profit_factor=round(pos.sum()/(-neg.sum()),3),worst_close=round(v.ret.min(),3),worst_low=round(v.low.min(),3),first_open_below2=int((v.first_open<=-2).sum()),first_open_below3=int((v.first_open<=-3).sum()),first_worst=round(v.first_open.min(),3),any_gaps2=int((v.gap<=-2).sum()),any_gaps3=int((v.gap<=-3).sum()),worst_gap=round(v.gap.min(),3),low5=int((v.low<=-5).sum()),low10=int((v.low<=-10).sum())))
+                  if delay==0:
+                      for col in ['gap','low','ret','first_open']:
+                          extremes.append(dict(hold=h,kind=col,**v.loc[v[col].idxmin()].to_dict()))
+          print('RISK_JSON',json.dumps(risk))
+          print('EXTREMES_JSON',json.dumps(extremes))
           print(pd.DataFrame(rows).to_string(index=False))
           assert len(inds)>=40, 'insufficient coverage'
           PY
