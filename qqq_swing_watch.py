@@ -85,7 +85,7 @@ def message(today,price,prev,two,opening,high,low,at):
 def market_snapshot(today,bars):
     expected=pd.date_range(ts_at(today,9,30),ts_at(today,15,54),freq="min")
     session=bars.reindex(expected)
-    if len(session)!=325 or not session.map(good).all().all(): raise ValueError("incomplete completed regular minutes")
+    if len(session)!=385 or not session.map(good).all().all(): raise ValueError("incomplete completed regular minutes")
     return float(session.close.iloc[-1]),float(session.open.iloc[0]),float(session.high.max()),float(session.low.min())
 
 def send(msg,notify):
