@@ -1,0 +1,42 @@
+name: QQQ shares close pullback alert
+"on":
+  schedule:
+    # Start early so setup completes before the 15:55 ET signal.
+    - cron: '47 15 * * 1-5'
+      timezone: America/New_York
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'qqq_swing_watch.py'
+      - '.github/workflows/qqq_swing_watch.yml'
+permissions:
+  contents: read
+concurrency:
+  group: qqq-shares-close-${{ github.event_name }}
+  cancel-in-progress: false
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -q 'pandas>=2.2,<3' 'exchange-calendars>=4.7,<5' 'requests>=2.32,<3'
+      - run: python qqq_swing_watch.py --mode self-test
+      - uses: actions/cache@v4
+        if: github.event_name == 'schedule'
+        with:
+          path: .qqq-swing-cache
+          key: qqq-shares-close-v1-${{ github.run_id }}
+          restore-keys: qqq-shares-close-v1-
+      - name: Historical data smoke test (no message)
+        if: github.event_name != 'schedule'
+        run: python qqq_swing_watch.py --mode smoke
+      - name: Check 15:55 signal and alert only if qualified
+        if: github.event_name == 'schedule'
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python qqq_swing_watch.py --mode notify
