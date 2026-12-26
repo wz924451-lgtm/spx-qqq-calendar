@@ -88,7 +88,7 @@ jobs:
           for delay in range(5):
               p=f.entry.iloc[inds+delay].to_numpy();ret=(d.close.iloc[inds+5].to_numpy()/p-1)*100
               print(delay+1,len(ret),int((ret>0).sum()),round(ret.mean(),4),round(np.median(ret),4))
-          for h in [1,3,5,10]:
+          for h in [1,3,5,10,15,20,30,40,60]:
               cohort=[i for i in inds if i+4+h<len(d)]
               for delay in range(5):
                   out=[]
@@ -103,6 +103,19 @@ jobs:
                   if not len(v):continue
                   rows.append(dict(day=delay+1,hold=h,n=len(v),up=int((v[:,0]>0).sum()),pct_up=round(100*(v[:,0]>0).mean(),2),avg_close=round(v[:,0].mean(),4),median_close=round(np.median(v[:,0]),4),avg_max_up=round(v[:,1].mean(),4),avg_max_down=round(v[:,2].mean(),4),touch1=int((v[:,1]>=1).sum()),touch2=int((v[:,1]>=2).sum()),avg_entry_vs_signal=round(v[:,3].mean(),4)))
           print('RESULT_JSON',json.dumps(rows))
+          # Same cohort, all horizons; compare against all eligible ordinary sessions.
+          common=[i for i in inds if i+4+60<len(d)]
+          base=np.flatnonzero(f.entry.notna().to_numpy() & (d.index>=pd.Timestamp('2023-01-01')) & (np.arange(len(d))+60<len(d)))
+          commonrows=[]
+          for h in [5,10,15,20,30,40,60]:
+              allret=(d.close.iloc[base+h].to_numpy()/f.entry.iloc[base].to_numpy()-1)*100
+              for delay in range(5):
+                  k=np.array(common)+delay
+                  p=f.entry.iloc[k].to_numpy()
+                  ret=(d.close.iloc[k+h].to_numpy()/p-1)*100
+                  down=[100*(min(raw[d.index[j]].loc[385:].low.min(),d.low.iloc[j+1:j+h+1].min())/price-1) for j,price in zip(k,p)]
+                  commonrows.append(dict(hold=h,day=delay+1,n=len(ret),up=int((ret>0).sum()),avg=round(ret.mean(),4),median=round(np.median(ret),4),avg_low=round(np.mean(down),4),worst_low=round(min(down),4),baseline_up=round(100*(allret>0).mean(),2),baseline_avg=round(allret.mean(),4),baseline_n=len(allret)))
+          print('COMMON_JSON',json.dumps(commonrows))
           print(pd.DataFrame(rows).to_string(index=False))
           assert len(inds)>=40, 'insufficient coverage'
           PY
