@@ -37,11 +37,11 @@ jobs:
           a=pd.read_parquet(p);a.index=pd.to_datetime(a.ts,utc=True).dt.tz_convert('America/New_York').dt.tz_localize(None);a=a.drop(columns=['ts','symbol']);a['res']=1
           a=a.loc['2022-12-01':'2026-12-24']
           print('Minute coverage:',a.index.min(),a.index.max())
-          b=chart('5m',{'range':'60d'})
+          b=chart('5m',{'range':'60d','includePrePost':'true'})
           if b is not None:
               b=b[b.index.normalize()>a.index.max().normalize()];b=b.loc[:'2026-12-24'];b['res']=5
               a=pd.concat([a,b]).sort_index()
-          a=a[~a.index.duplicated(keep='last')];a['date']=a.index.normalize();a['m']=a.index.hour*60+a.index.minute-570;a=a[a.m.between(0,389)]
+          a=a[~a.index.duplicated(keep='last')];extended=a.copy();a['date']=a.index.normalize();a['m']=a.index.hour*60+a.index.minute-570;a=a[a.m.between(0,389)]
           daily=chart('1d',{'period1':int(pd.Timestamp('2022-12-01',tz='UTC').timestamp()),'period2':int(pd.Timestamp('2026-12-26',tz='UTC').timestamp())})
           if daily is not None:
               daily.index=daily.index.normalize();daily=daily.loc['2022-12-01':'2026-12-24'];daily=daily[~daily.index.duplicated()]
@@ -138,6 +138,53 @@ jobs:
                           extremes.append(dict(hold=h,kind=col,**v.loc[v[col].idxmin()].to_dict()))
           print('RISK_JSON',json.dumps(risk))
           print('EXTREMES_JSON',json.dumps(extremes))
+          print('EXT_COVERAGE',extended.index.hour.value_counts().sort_index().to_dict())
+          # Signal given at 15:55; after regular close use prior close as known limit reference.
+          sessiondata=[]
+          for i in inds:
+              if i+5>=len(d):continue
+              dt=d.index[i]; nxt=d.index[i+1]; ep=float(f.entry.iloc[i]); cp=float(d.close.iloc[i]); end=float(d.close.iloc[i+5])
+              after=extended[(extended.index>=dt+pd.Timedelta(hours=16))&(extended.index<dt+pd.Timedelta(hours=20))]
+              pm=extended[(extended.index>=nxt+pd.Timedelta(hours=4))&(extended.index<nxt+pd.Timedelta(hours=9,minutes=30))]
+              overnight=extended[(extended.index>=nxt-pd.Timedelta(hours=4))&(extended.index<nxt+pd.Timedelta(hours=4))]
+              # Five-minute bin coverage guards against classifying missing bars as no fills.
+              a_bins=len(after.index.floor('5min').unique());p_bins=len(pm.index.floor('5min').unique());o_bins=len(overnight.index.floor('5min').unique())
+              sessiondata.append(dict(i=i,dt=dt,nxt=nxt,ep=ep,cp=cp,end=end,after=after,pm=pm,overnight=overnight,ab=a_bins,pb=p_bins,ob=o_bins))
+          print('EXT_SIGNAL_COVERAGE',[(str(z['dt'].date()),z['ab'],z['pb'],z['ob']) for z in sessiondata])
+          print('EXT_LIMIT_DATA',{'after_ok':sum(z['ab']>=36 for z in sessiondata),'premarket_ok':sum(z['pb']>=49 for z in sessiondata),'overnight_ok':sum(z['ob']>=72 for z in sessiondata)})
+          exrows=[]
+          for phase in ['after','pm','both','overnight']:
+              cohort=[z for z in sessiondata if (z['ab']>=36 if phase=='after' else z['pb']>=49 if phase=='pm' else z['ab']>=36 and z['pb']>=49 if phase=='both' else z['ob']>=72)]
+              if not cohort:continue
+              for h in [1,5,10]:
+                  co=[z for z in cohort if z['i']+h<len(d)]
+                  for discount in [0,.25,.5,.75,1,1.5,2]:
+                      ret=[];vs=[];comp=[]
+                      for z in co:
+                          limit=z['cp']*(1-discount/100)
+                          g=pd.concat([z['after'],z['pm']]) if phase=='both' else z[phase]
+                          end=float(d.close.iloc[z['i']+h]);base=100*(end/z['ep']-1)
+                          # Strict penetration beyond the limit mitigates touch-only fills; not quote-based.
+                          hit=g[g.low<limit]
+                          if len(hit):
+                              bar=hit.iloc[0];p=min(float(bar.open),limit)
+                              ret.append(100*(end/p-1));vs.append(100*(p/z['ep']-1));comp.append(base)
+                      v=np.asarray(ret)
+                      exrows.append(dict(phase=phase,hold=h,discount=discount,n=len(co),fills=len(v),up=int((v>0).sum()),avg_return=round(v.mean(),4) if len(v) else None,avg_price_vs_1555=round(np.mean(vs),4) if len(v) else None,matched_base_mean=round(np.mean(comp),4) if len(v) else None,all_signal_avg=round(v.sum()/len(co),4),base_up=sum(float(d.close.iloc[z['i']+h])>z['ep'] for z in co),base_avg=round(np.mean([100*(float(d.close.iloc[z['i']+h])/z['ep']-1) for z in co]),4)))
+          print('EXLIMIT_JSON',json.dumps(exrows))
+          fixedrows=[]
+          for label,hm,phase in [('18:00',18*60,'after'),('19:55',19*60+55,'after'),('04:00',4*60,'pm'),('08:00',8*60,'pm'),('09:25',9*60+25,'pm'),('09:30',9*60+30,'open')]:
+              for h in [1,5,10]:
+                  ret=[];vs=[];base=[]
+                  for z in sessiondata:
+                      if z['i']+h>=len(d):continue
+                      t=z['dt'] if phase=='after' else z['nxt']
+                      t=t+pd.Timedelta(minutes=hm)
+                      if t not in extended.index:continue
+                      p=float(extended.loc[t,'open']);end=float(d.close.iloc[z['i']+h])
+                      ret.append(100*(end/p-1));vs.append(100*(p/z['ep']-1));base.append(100*(end/z['ep']-1))
+                  if ret:fixedrows.append(dict(time=label,hold=h,n=len(ret),up=int((np.array(ret)>0).sum()),avg_return=round(np.mean(ret),4),avg_price_vs_1555=round(np.mean(vs),4),matched_base_avg=round(np.mean(base),4),matched_base_up=int((np.array(base)>0).sum())))
+          print('EXFIXED_JSON',json.dumps(fixedrows))
           print(pd.DataFrame(rows).to_string(index=False))
           assert len(inds)>=40, 'insufficient coverage'
           PY
