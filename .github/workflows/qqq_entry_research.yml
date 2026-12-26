@@ -1,0 +1,108 @@
+name: QQQ entry research (2023-2026)
+on:
+  push:
+    branches:
+      - research/qqq-entry-20261226
+    paths:
+      - '.github/workflows/qqq_entry_research.yml'
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip -q install pandas numpy pyarrow requests
+      - name: Run paired entry study without exit rules
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, requests, pandas as pd, numpy as np
+          from pathlib import Path
+          UA={'User-Agent':'Mozilla/5.0'}
+          def chart(interval, params):
+              for host in ['query1.finance.yahoo.com','query2.finance.yahoo.com']:
+                  try:
+                      r=requests.get(f'https://{host}/v8/finance/chart/QQQ',params={'interval':interval,'includePrePost':'false',**params},headers=UA,timeout=45)
+                      r.raise_for_status()
+                      j=r.json()['chart']['result'][0]
+                      return pd.DataFrame(j['indicators']['quote'][0],index=pd.to_datetime(j['timestamp'],unit='s',utc=True).tz_convert('America/New_York').tz_localize(None)).dropna(subset=['open','high','low','close'])
+                  except Exception as e: print('YAHOO',host,interval,str(e)[:150])
+              return None
+          p=Path('/tmp/QQQ.parquet')
+          r=requests.get('https://huggingface.co/datasets/syncster-data/historical-market-data/resolve/main/data/stocks/1m/Q/QQQ.parquet',timeout=120);r.raise_for_status();p.write_bytes(r.content)
+          a=pd.read_parquet(p);a.index=pd.to_datetime(a.ts,utc=True).dt.tz_convert('America/New_York').dt.tz_localize(None);a=a.drop(columns=['ts','symbol']);a['res']=1
+          a=a.loc['2022-12-01':'2026-12-24']
+          print('Minute coverage:',a.index.min(),a.index.max())
+          b=chart('5m',{'range':'60d'})
+          if b is not None:
+              b=b[b.index.normalize()>a.index.max().normalize()];b=b.loc[:'2026-12-24'];b['res']=5
+              a=pd.concat([a,b]).sort_index()
+          a=a[~a.index.duplicated(keep='last')];a['date']=a.index.normalize();a['m']=a.index.hour*60+a.index.minute-570;a=a[a.m.between(0,389)]
+          daily=chart('1d',{'period1':int(pd.Timestamp('2022-12-01',tz='UTC').timestamp()),'period2':int(pd.Timestamp('2026-12-26',tz='UTC').timestamp())})
+          if daily is not None:
+              daily.index=daily.index.normalize();daily=daily.loc['2022-12-01':'2026-12-24'];daily=daily[~daily.index.duplicated()]
+              print('Daily source Yahoo',daily.index.min(),daily.index.max())
+          else:
+              print('Daily source: aggregate RTH minutes only; no exact Yahoo daily comparison')
+          raw={};feat=[];daily_agg=[]
+          for dt,g in a.groupby('date'):
+              g=g.set_index('m').sort_index();res=int(g.res.iloc[0])
+              end=390 if 390-res in g.index else 210 if 210-res in g.index and g.index.max()<=210 else None
+              if end is None:continue
+              g=g[g.index<end]
+              if not np.array_equal(np.unique(g.index//5*5),np.arange(0,end,5)):continue
+              c=g.close.iloc[-1];hi=g.high.max();lo=g.low.min();op=g.open.iloc[0]
+              daily_agg.append(dict(date=dt,close=c,high=hi,low=lo,open=op))
+              if daily is not None:
+                  if dt not in daily.index:continue
+                  day=daily.loc[dt]
+                  if max(abs(c/day.close-1),abs(hi/day.high-1),abs(lo/day.low-1))>.015:continue
+              raw[dt]=g
+              if end!=390 or 385 not in g.index or 385-res not in g.index:continue
+              q=g[g.index<385]
+              feat.append(dict(date=dt,ref=q.close.iloc[-1],entry=g.loc[385,'open'],res=res))
+          d=daily if daily is not None else pd.DataFrame(daily_agg).set_index('date').sort_index()
+          f=pd.DataFrame(feat).set_index('date').reindex(d.index);prev=d.close.shift(1)
+          signal=(f.ref<prev)&(f.ref/d.close.shift(2)-1<=-.01)&f.entry.notna()
+          # Require same five available entries and complete comparison horizon.
+          elig=signal.copy()
+          for k in range(5): elig &= f.entry.shift(-k).notna()
+          elig &= d.close.shift(-7).notna()
+          inds=[]
+          for i in np.flatnonzero(elig):
+              if not inds or i>=inds[-1]+8:inds.append(i)
+          inds=np.asarray([i for i in inds if d.index[i]>=pd.Timestamp('2023-01-01')],dtype=int)
+          print('Base matched signals:',len(inds),'last:',d.index[inds[-1]] if len(inds) else None,'15:55 coverage:',f.entry.notna().sum(),'5m:',sum(f.res==5))
+          # Compare actual entry prices, not ex-post selected positions.
+          lowests=np.zeros(5,dtype=int)
+          for i in inds:
+              p=f.entry.iloc[i:i+5].to_numpy()
+              lowests[np.argmin(p)]+=1
+          print('LOWEST_PRICE_DAY',lowests.tolist())
+          print('SAME_EXIT_5TH_SESSION_AFTER_SIGNAL:')
+          rows=[]
+          for delay in range(5):
+              p=f.entry.iloc[inds+delay].to_numpy();ret=(d.close.iloc[inds+5].to_numpy()/p-1)*100
+              print(delay+1,len(ret),int((ret>0).sum()),round(ret.mean(),4),round(np.median(ret),4))
+          for h in [1,3,5,10]:
+              cohort=[i for i in inds if i+4+h<len(d)]
+              for delay in range(5):
+                  out=[]
+                  for i in cohort:
+                      k=i+delay;dt=d.index[k];p=float(f.entry.iloc[k])
+                      tail=raw[dt].loc[385:]
+                      later=d.iloc[k+1:k+h+1]
+                      top=max(tail.high.max(),later.high.max());bottom=min(tail.low.min(),later.low.min())
+                      ret=100*(d.close.iloc[k+h]/p-1)
+                      out.append([ret,100*(top/p-1),100*(bottom/p-1),100*(p/float(f.entry.iloc[i])-1)])
+                  v=np.asarray(out)
+                  if not len(v):continue
+                  rows.append(dict(day=delay+1,hold=h,n=len(v),up=int((v[:,0]>0).sum()),pct_up=round(100*(v[:,0]>0).mean(),2),avg_close=round(v[:,0].mean(),4),median_close=round(np.median(v[:,0]),4),avg_max_up=round(v[:,1].mean(),4),avg_max_down=round(v[:,2].mean(),4),touch1=int((v[:,1]>=1).sum()),touch2=int((v[:,1]>=2).sum()),avg_entry_vs_signal=round(v[:,3].mean(),4)))
+          print('RESULT_JSON',json.dumps(rows))
+          print(pd.DataFrame(rows).to_string(index=False))
+          assert len(inds)>=40, 'insufficient coverage'
+          PY
