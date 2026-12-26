@@ -185,6 +185,19 @@ jobs:
                       ret.append(100*(end/p-1));vs.append(100*(p/z['ep']-1));base.append(100*(end/z['ep']-1))
                   if ret:fixedrows.append(dict(time=label,hold=h,n=len(ret),up=int((np.array(ret)>0).sum()),avg_return=round(np.mean(ret),4),avg_price_vs_1555=round(np.mean(vs),4),matched_base_avg=round(np.mean(base),4),matched_base_up=int((np.array(base)>0).sum())))
           print('EXFIXED_JSON',json.dumps(fixedrows))
+          candles=[]
+          for z in sessiondata:
+              i=z['i']; rr=d.iloc[i]; prevclose=d.close.iloc[i-1]; rng=rr.high-rr.low
+              closepos=(rr.close-rr.low)/rng if rng else 0.5
+              lw=(min(rr.open,rr.close)-rr.low)/rng if rng else 0
+              rngpct=100*rng/prevclose;body=100*(rr.close/rr.open-1);lowpct=100*(rr.low/prevclose-1)
+              longred=rngpct>=2 and body<=-1 and closepos<=.3
+              hammer=rngpct>=2 and lowpct<=-1.5 and lw>=.35 and closepos>=.5
+              label='longred' if longred else 'hammer' if hammer else 'other'
+              a=100*(z['after'].low.min()/z['cp']-1) if z['ab']>=36 else None
+              b=100*(z['pm'].low.min()/z['cp']-1) if z['pb']>=49 else None
+              candles.append(dict(date=str(z['dt'].date()),label=label,range_pct=round(rngpct,3),body_pct=round(body,3),close_pos=round(closepos,3),lower_wick=round(lw,3),low_vs_prev=round(lowpct,3),after_low=round(a,3) if a is not None else None,pm_low=round(b,3) if b is not None else None,ret5=round(100*(z['end']/z['ep']-1),3)))
+          print('CANDLES_JSON',json.dumps(candles))
           print(pd.DataFrame(rows).to_string(index=False))
           assert len(inds)>=40, 'insufficient coverage'
           PY
