@@ -14,6 +14,7 @@ from datetime import datetime, date, timedelta
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
+from pathlib import Path
 
 ET = ZoneInfo("America/New_York")
 CN = ZoneInfo("Asia/Shanghai")
@@ -47,7 +48,11 @@ def read(url, sec=False, timeout=9):
         return r.read()
 
 def universe():
-    mapping={x["ticker"]:int(x["cik_str"]) for x in json.loads(read(SEC_MAP,True)).values()}
+    try:
+        mapping={x["ticker"]:int(x["cik_str"]) for x in json.loads(read(SEC_MAP,True)).values()}
+    except Exception:
+        mapping=json.loads(Path(__file__).with_name("earnings_cik_map.json").read_text())
+        print("SEC ticker endpoint unavailable; using 2026-12-28 public ticker/CIK snapshot of US $10B+ issuers",flush=True)
     rows=list(csv.DictReader(io.StringIO(read(CAP_URL,timeout=30).decode("utf-8-sig"))))
     by_cik={}
     for r in rows:
