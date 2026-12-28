@@ -644,31 +644,25 @@ def event_self_test():
     assert "结束观察" in strategy_message(ct.date(),ct,45,q,None,None,ctx)
     print("Concise Event/VIX self-test passed (synthetic, no Discord send)")
 
-def main():
-    a=argparse.ArgumentParser()
-    a.add_argument("--stage",type=int,choices=WINDOWS,default=5)
-    a.add_argument("--self-test",action="store_true")
-    a.add_argument("--notify",action="store_true")
-    a.add_argument("--date",type=date.fromisoformat,help="historical preview, never notify")
-    a.add_argument("--force-context",action="store_true",help="preview sources on a non-gap date; no notification")
-    args=a.parse_args()
-    if args.self_test: self_test();event_self_test();return
-    now=pd.Timestamp.now(tz=NY); today=args.date or now.date()
+def run_stage(stage,notify=False,requested_date=None,force_context=False):
+    """Evaluate one completed window. False indicates unavailable/late data."""
+    if notify and (requested_date or force_context):
+        raise SystemExit("Preview must not send Discord")
+    now=pd.Timestamp.now(tz=NY); today=requested_date or now.date()
     info=session(today)
-    if info is None:print("Exchange closed; no gap notification");return
+    if info is None:print("Exchange closed; no gap notification");return True
     op,close,prev,previous_close=info
-    pre=args.stage==0
-    cut=op-pd.Timedelta(minutes=5) if pre else op+pd.Timedelta(minutes=args.stage)
-    if cut>close or now<cut:print("Not yet a completed observation window");return
-    if args.notify and (args.date or args.force_context):raise SystemExit("Preview must not send Discord")
-    if pre and args.notify and now>=op:
-        print("Premarket schedule late: after open, no DC");return
+    pre=stage==0
+    cut=op-pd.Timedelta(minutes=5) if pre else op+pd.Timedelta(minutes=stage)
+    if cut>close or now<cut:print("Not yet a completed observation window");return False
+    if pre and notify and now>=op:
+        print("Premarket schedule late: after open, no DC");return False
     delayed=(not pre and now>cut+pd.Timedelta(minutes=15))
-    if delayed and args.notify:
-        print("Late scheduled job; no Discord");return
+    if delayed and notify:
+        print("Late scheduled job; no Discord");return False
     try:q=market_retry("QQQ",op,prev,cut,pre=pre)
     except Exception as e:
-        print("QQQ market data missing or stale; skip alert",type(e).__name__);return
+        print("QQQ market data missing or stale; skip alert",type(e).__name__);return False
     ctx=event_inputs(today,cut,prev,previous_close)
     core=bool(ctx["macros"] or ctx["chips"])
     tier=event_tier(q["gap"],ctx["vix"],core)
@@ -676,15 +670,105 @@ def main():
     # Event-only: no generic gap alert. A low-tier scheduled core event is an
     # informational premarket alert only. Previous calendar jobs remain untouched.
     eligible=core and (tier>=3 or pre)
-    if not eligible and not args.force_context:
-        print("No qualifying event strategy alert; existing calendar unaffected");return
+    if not eligible and not force_context:
+        print("No qualifying event strategy alert; existing calendar unaffected");return True
     s,spy,_=optional_context(op,prev,cut,q["prior"],pre=pre)
     delayed=delayed or (not pre and pd.Timestamp.now(tz=NY)>cut+pd.Timedelta(minutes=15))
     timely=(pd.Timestamp.now(tz=NY)<op if pre else not delayed)
-    notify=args.notify and eligible and timely
-    deliver(strategy_message(today,cut,args.stage,q,s,spy,ctx,delayed),notify)
+    if notify and eligible and not timely:
+        print("Data processing completed past alert deadline; no Discord");return False
+    deliver(strategy_message(today,cut,stage,q,s,spy,ctx,delayed),notify and eligible and timely)
     # Long news coverage is available only in manual preview logs; no duplicate DC.
-    if args.force_context:
+    if force_context:
         deliver(context_message(today,cut,previous_close),False)
+    return True
+
+def watch_plan(op,close):
+    """Plan the same five observation windows, anchored to NYSE session open."""
+    plan=[]
+    for stage in WINDOWS:
+        cut=op-pd.Timedelta(minutes=5) if stage==0 else op+pd.Timedelta(minutes=stage)
+        due=cut if stage==0 else cut+pd.Timedelta(minutes=2)
+        deadline=op if stage==0 else cut+pd.Timedelta(minutes=15)
+        if due<=close:plan.append((stage,due,deadline))
+    return plan
+
+def watch_session(op,close,runner,clock=None,sleep_fn=None):
+    """One bounded process: wait for each checkpoint, never replay an old stage.
+
+    A failed/stale window does not prevent the remaining timely windows.
+    If a newer observation window is already due, skip any older one.
+    """
+    clock=clock or (lambda:pd.Timestamp.now(tz=NY))
+    sleep_fn=sleep_fn or time.sleep
+    plan=watch_plan(op,close)
+    errors=[]
+    print(f"Opening event watcher ready {clock():%Y-%m-%d %H:%M:%S %Z}; stages "+" / ".join(f"{due:%H:%M}" for _,due,_ in plan),flush=True)
+    for i,(stage,due,deadline) in enumerate(plan):
+        while clock()<due:
+            sleep_fn(min(30,max(0,(due-clock()).total_seconds())))
+        now=clock()
+        superseded=i+1<len(plan) and now>=plan[i+1][1]
+        expired=now>=deadline if stage==0 else now>deadline
+        if now.date()!=op.date() or superseded or expired:
+            reason="superseded" if superseded else "late"
+            print(f"Stage {stage:02d} missed ({reason}), due {due:%H:%M} ET, now {now:%H:%M:%S} ET; no DC",flush=True)
+            errors.append(stage)
+            continue
+        print(f"Stage {stage:02d} start {now:%H:%M:%S} ET",flush=True)
+        try:
+            if not runner(stage):errors.append(stage)
+        except Exception as exc:
+            # A Discord timeout has ambiguous delivery. Never retry the stage
+            # (including a partial multi-chunk send); continue the next one.
+            print(f"Stage {stage:02d} failed: {type(exc).__name__}; no repeat",flush=True)
+            errors.append(stage)
+    print(f"Opening event watcher finished; missed/failed stages: {errors or 'none'}",flush=True)
+    return not errors
+
+def watch_self_test():
+    op=pd.Timestamp("2026-12-29 09:30",tz=NY); close=op+pd.Timedelta(hours=6,minutes=30)
+    assert [due.strftime("%H:%M") for _,due,_ in watch_plan(op,close)]==["09:25","09:37","09:47","10:02","10:17"]
+    def check(start,expected,success,fail_stage=None):
+        now=pd.Timestamp(f"2026-12-29 {start}",tz=NY)
+        calls=[]
+        def clock():return now
+        def pause(seconds):
+            nonlocal now
+            now+=pd.Timedelta(seconds=seconds)
+        def runner(stage):
+            calls.append(stage)
+            if stage==fail_stage:raise RuntimeError("synthetic failed stage")
+            return True
+        assert watch_session(op,close,runner,clock,pause)==success
+        assert calls==expected
+    check("08:51",[0,5,15,30,45],True)  # 46-minute GitHub queue delay
+    check("09:48",[15,30,45],False)      # stale/superseded stages not replayed
+    check("10:31",[],False)             # every window expired
+    check("08:05",[0,5,15,30,45],False,5) # no repeated send; remaining stages run
+    assert [due.strftime("%H:%M") for _,due,_ in watch_plan(op,op+pd.Timedelta(hours=3,minutes=30))]==["09:25","09:37","09:47","10:02","10:17"]
+    summer=pd.Timestamp("2027-07-06 09:30",tz=NY)
+    assert watch_plan(summer,summer+pd.Timedelta(hours=6,minutes=30))[0][1].strftime("%H:%M %Z")=="09:25 EDT"
+    print("Early opening watcher self-test passed (synthetic clocks, no Discord send)")
+
+def main():
+    a=argparse.ArgumentParser()
+    a.add_argument("--stage",type=int,choices=WINDOWS,default=5)
+    a.add_argument("--self-test",action="store_true")
+    a.add_argument("--watch",action="store_true",help="wait for all five current-session checkpoints")
+    a.add_argument("--notify",action="store_true")
+    a.add_argument("--date",type=date.fromisoformat,help="historical preview, never notify")
+    a.add_argument("--force-context",action="store_true",help="preview sources on a non-gap date; no notification")
+    args=a.parse_args()
+    if args.self_test:self_test();event_self_test();watch_self_test();return
+    if args.watch:
+        if args.date or args.force_context:raise SystemExit("Live watcher cannot run historical/force-context preview")
+        info=session(pd.Timestamp.now(tz=NY).date())
+        if info is None:print("Exchange closed; no gap notification");return
+        op,close,_,_=info
+        if not watch_session(op,close,lambda stage:run_stage(stage,args.notify)):
+            raise SystemExit(1)
+    else:
+        run_stage(args.stage,args.notify,args.date,args.force_context)
 
 if __name__=="__main__":main()
