@@ -1,0 +1,47 @@
+name: Non-earnings low-gap stock watch
+"on":
+  schedule:
+    - cron: '20 8 * * 1-5'
+      timezone: America/New_York
+    - cron: '20 14 * * 1-5'
+      timezone: America/New_York
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - lowgap_watch.py
+      - earnings_watch.py
+      - .github/workflows/lowgap_watch.yml
+permissions:
+  contents: read
+concurrency:
+  group: lowgap-shares-${{ github.event_name }}-${{ github.event.schedule }}
+  cancel-in-progress: false
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 125
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -q 'pandas>=2.2,<3' 'exchange-calendars>=4.7,<5' 'matplotlib>=3.9,<4'
+      - run: python -u lowgap_watch.py --mode self-test
+      - name: Public data smoke test (no Discord)
+        if: github.event_name != 'schedule'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -u lowgap_watch.py --mode smoke
+      - name: Current-session observation (scheduled first attempt only)
+        if: github.event_name == 'schedule' && github.run_attempt == 1
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SESSION_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          case "$SESSION_SCHEDULE" in
+            '20 8 * * 1-5') python -u lowgap_watch.py --mode open ;;
+            '20 14 * * 1-5') python -u lowgap_watch.py --mode close ;;
+            *) exit 0 ;;
+          esac
