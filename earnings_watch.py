@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Earnings-day opening research, Discord observations only (no orders)."""
 import argparse
+import base64
 import csv
 import io
 import json
@@ -94,11 +95,16 @@ def earnings_candidates(stocks,start,end):
         except Exception: return r,None,False
     with ThreadPoolExecutor(max_workers=8) as pool:
         result=list(pool.map(check,stocks))
+    failed_rows=[r for r,_,valid in result if not valid]
+    if failed_rows:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            retry=list(pool.map(check,failed_rows))
+        result=[x for x in result if x[2]]+retry
     failures=[r["ticker"] for r,_,valid in result if not valid]
     print(f"SEC coverage {len(result)-len(failures)}/{len(result)}; missing {','.join(failures) or 'none'}",flush=True)
     if len(failures)>len(stocks)*0.15:
         raise RuntimeError("SEC disclosure coverage inadequate; no unreliable alerts")
-    return {r["ticker"]:{**r,"event":tm} for r,tm,valid in result if valid and tm is not None}
+    return {r["ticker"]:{**r,"event":tm} for r,tm,valid in result if valid and tm is not None},len(result)-len(failures)
 
 def valid(x):
     return isinstance(x,(int,float)) and math.isfinite(x) and x>0
@@ -196,6 +202,62 @@ def send(msg):
 def wait_for(tm):
     while now()<tm: time.sleep(min(5,max(0.1,(tm-now()).total_seconds())))
 
+def prepare():
+    """Run on a computer with lawful SEC access; output public filing metadata only."""
+    d=now().date();info=sessions(d)
+    if info is None:
+        print("Market closed; no cache");return
+    _,prior_close=info
+    stocks=universe()
+    opening=at(d,9,30)
+    cutoff=min(now(),opening)
+    candidates,checked=earnings_candidates(stocks,prior_close,cutoff)
+    payload={"version":1,"date":d.isoformat(),"start":prior_close.isoformat(),"cutoff":cutoff.isoformat(),
+             "prepared_at":now().isoformat(),"universe":len(stocks),"checked":checked,
+             "candidates":[{**r,"event":r["event"].isoformat()} for r in candidates.values()]}
+    Path("earnings_disclosures.json").write_text(json.dumps(payload,ensure_ascii=False,indent=2)+"\n")
+    print(f"Prepared {len(candidates)} actual public SEC earnings candidates for {d}, coverage {checked}/{len(stocks)}.")
+
+def fetch_cache():
+    url="https://api.github.com/repos/wz924451-lgtm/spx-qqq-calendar/contents/earnings_disclosures.json?ref=main"
+    headers={"User-Agent":"earnings-watch","Accept":"application/vnd.github+json","Cache-Control":"no-cache"}
+    token=os.getenv("GITHUB_TOKEN")
+    if token:headers["Authorization"]="Bearer "+token
+    try:
+        with urlopen(Request(url,headers=headers),timeout=6) as r:
+            meta=json.load(r)
+        return json.loads(base64.b64decode(meta["content"]))
+    except Exception:raise RuntimeError("Public earnings disclosure cache unavailable") from None
+
+def validate_cache(payload,d,prior_close,earliest):
+    if payload["version"]!=1 or payload["date"]!=d.isoformat():raise ValueError("wrong date")
+    start=datetime.fromisoformat(payload["start"])
+    cut=datetime.fromisoformat(payload["cutoff"])
+    made=datetime.fromisoformat(payload["prepared_at"])
+    if start!=prior_close or not earliest<=cut<=at(d,9,30) or made<cut or made>now()+timedelta(minutes=1):
+        raise ValueError("wrong disclosure window/freshness")
+    if payload["universe"]<50 or payload["checked"]<payload["universe"]*.85:
+        raise ValueError("inadequate SEC coverage")
+    out={}
+    for r in payload["candidates"]:
+        tm=datetime.fromisoformat(r["event"])
+        if not start<=tm<cut or not re.fullmatch("[A-Z]{1,5}",r["ticker"]) or r["cap"]<CAP_MIN:
+            raise ValueError("invalid cached event")
+        out[r["ticker"]]={**r,"event":tm}
+    print(f"SEC public metadata cache {cut:%m-%d %H:%M} ET, coverage {payload['checked']}/{payload['universe']}",flush=True)
+    return out
+
+def cached_candidates(d,prior_close):
+    # A direct SEC request from GitHub returned 403. Use only a fresh public cache
+    # prepared independently on an authorized SEC-accessible computer.
+    wait_for(at(d,9,30))
+    while now()<at(d,9,34):
+        try:
+            return validate_cache(fetch_cache(),d,prior_close,at(d,9,25))
+        except Exception:
+            time.sleep(8)
+    raise RuntimeError("Fresh same-session public SEC metadata unavailable; skip signals")
+
 def live():
     d=now().date()
     info=sessions(d)
@@ -205,12 +267,7 @@ def live():
     deadline=at(d,10,32)
     if now()>=opening+timedelta(minutes=5):
         raise RuntimeError("Workflow started too late for earnings monitoring")
-    stocks=universe()
-    wait_for(at(d,9,27))
-    # Include prior actual regular close (including half days), through today's opening.
-    candidates=earnings_candidates(stocks,prior_close,min(now(),opening))
-    wait_for(at(d,9,30))
-    candidates.update(earnings_candidates(stocks,prior_close,opening))
+    candidates=cached_candidates(d,prior_close)
     print(f"Earnings candidates: {','.join(sorted(candidates)) or 'none'}",flush=True)
     if not candidates:return
     def setup(t):
@@ -280,19 +337,17 @@ def self_test():
 
 def smoke():
     stocks=universe()
-    r=next(x for x in stocks if x["ticker"]=="AAPL")
-    j=json.loads(read(f"{SEC_ROOT}CIK{r['cik']:010}.json",True))
-    assert "filings" in j and "recent" in j["filings"]
-    d=now().date()
-    while sessions(d) is None:d-=timedelta(days=1)
-    days,_=sessions(d)
+    payload=fetch_cache()
+    d=date.fromisoformat(payload["date"])
+    days,prior_close=sessions(d)
+    validate_cache(payload,d,prior_close,at(d,9,25))
     prev,hi,avg=history("AAPL",days)
     assert valid(prev) and valid(hi) and valid(avg)
     assert chart("AAPL","1m","5d")
-    print(f"Smoke passed: SEC/AAPL, {len(stocks)} cap universe, Yahoo daily & 5m/1m, 20-session average={avg:.0f}; no Discord.")
+    print(f"Smoke passed: SEC cache/AAPL, {len(stocks)} cap universe, Yahoo daily & 5m/1m, 20-session average={avg:.0f}; no Discord.")
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("--mode",choices=["self-test","smoke","notify"],default="self-test")
+    p.add_argument("--mode",choices=["self-test","smoke","notify","prepare"],default="self-test")
     mode=p.parse_args().mode
-    {"self-test":self_test,"smoke":smoke,"notify":live}[mode]()
+    {"self-test":self_test,"smoke":smoke,"notify":live,"prepare":prepare}[mode]()
