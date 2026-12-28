@@ -1,8 +1,8 @@
 name: QQQ shares close pullback alert
 "on":
   schedule:
-    # Start early so setup completes before the 15:55 ET signal.
-    - cron: '47 15 * * 1-5'
+    # Prestart well ahead of 15:55 ET to absorb Actions queue delays.
+    - cron: '20 14 * * 1-5'
       timezone: America/New_York
   workflow_dispatch:
   push:
@@ -18,7 +18,7 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 16
+    timeout-minutes: 115
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
