@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Earnings-day opening research, Discord observations only (no orders)."""
+import argparse
+import csv
+import io
+import json
+import math
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, date, timedelta
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+CN = ZoneInfo("Asia/Shanghai")
+UTC = ZoneInfo("UTC")
+UA = "Mozilla/5.0"
+SEC_UA = "spx-qqq-calendar market research https://github.com/wz924451-lgtm/spx-qqq-calendar"
+CAP_URL = "https://raw.githubusercontent.com/MeridianAlgo/TickerAtlas/main/data/US_Stocks.csv"
+SEC_MAP = "https://www.sec.gov/files/company_tickers.json"
+SEC_ROOT = "https://data.sec.gov/submissions/"
+CAP_MIN = 100_000_000_000
+MAX_DELAY = timedelta(minutes=3)
+SEC_LOCK = threading.Lock()
+SEC_NEXT = 0.0
+
+def now():
+    return datetime.now(ET)
+
+def at(d, h, m):
+    return datetime(d.year,d.month,d.day,h,m,tzinfo=ET)
+
+def read(url, sec=False, timeout=9):
+    global SEC_NEXT
+    if sec:
+        with SEC_LOCK:
+            delay = SEC_NEXT-time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            SEC_NEXT=time.monotonic()+0.22 # below 5 requests/sec
+    req=Request(url,headers={"User-Agent":SEC_UA if sec else UA,"Accept":"*/*"})
+    with urlopen(req,timeout=timeout) as r:
+        return r.read()
+
+def universe():
+    mapping={x["ticker"]:int(x["cik_str"]) for x in json.loads(read(SEC_MAP,True)).values()}
+    rows=list(csv.DictReader(io.StringIO(read(CAP_URL,timeout=30).decode("utf-8-sig"))))
+    by_cik={}
+    for r in rows:
+        t=r["ticker"]
+        if (not re.fullmatch("[A-Z]{1,5}",t) or t not in mapping
+            or r["country"]!="United States" or r["currency"]!="USD"
+            or r["quote_type"]!="EQUITY" or r.get("industry") in {"Shell Companies","Asset Management"}):
+            continue
+        try:
+            cap=float(r["market_cap"])
+            updated=datetime.fromisoformat(r["updated_at_utc"].replace("Z","+00:00"))
+            assert updated.tzinfo is not None
+        except (ValueError,TypeError,AssertionError):
+            continue
+        if not math.isfinite(cap) or cap<CAP_MIN or not timedelta(hours=-1)<=now()-updated<=timedelta(days=7):
+            continue
+        cik=mapping[t]
+        if cik not in by_cik or cap>by_cik[cik]["cap"] or (cap==by_cik[cik]["cap"] and t>by_cik[cik]["ticker"]):
+            by_cik[cik]={"ticker":t,"cik":cik,"cap":cap,"updated":updated.isoformat()}
+    if len(by_cik)<50:
+        raise RuntimeError("Market-cap universe unavailable/stale; do not use a fixed outdated list")
+    print(f"Fresh cap universe: {len(by_cik)} US issuers, >=$100B",flush=True)
+    return list(by_cik.values())
+
+def event_in_window(recent, start, end):
+    hits=[]
+    for form,items,stamp in zip(recent["form"],recent["items"],recent["acceptanceDateTime"]):
+        if form!="8-K" or "2.02" not in str(items) or not stamp: continue
+        try: tm=datetime.fromisoformat(stamp.replace("Z","+00:00")).astimezone(ET)
+        except ValueError: continue
+        if start<=tm<end: hits.append(tm)
+    return min(hits) if hits else None
+
+def earnings_candidates(stocks,start,end):
+    def check(r):
+        try:
+            recent=json.loads(read(f"{SEC_ROOT}CIK{r['cik']:010}.json",True,timeout=6))["filings"]["recent"]
+            return r,event_in_window(recent,start,end),True
+        except Exception: return r,None,False
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        result=list(pool.map(check,stocks))
+    failures=[r["ticker"] for r,_,valid in result if not valid]
+    print(f"SEC coverage {len(result)-len(failures)}/{len(result)}; missing {','.join(failures) or 'none'}",flush=True)
+    if len(failures)>len(stocks)*0.15:
+        raise RuntimeError("SEC disclosure coverage inadequate; no unreliable alerts")
+    return {r["ticker"]:{**r,"event":tm} for r,tm,valid in result if valid and tm is not None}
+
+def valid(x):
+    return isinstance(x,(int,float)) and math.isfinite(x) and x>0
+
+def chart(ticker,interval,span):
+    for host in ("query1.finance.yahoo.com","query2.finance.yahoo.com"):
+        try:
+            url=f"https://{host}/v8/finance/chart/{ticker}?"+urlencode({"range":span,"interval":interval,"includePrePost":"false"})
+            j=json.loads(read(url,timeout=5))["chart"]["result"][0]
+            meta=j["meta"]
+            if meta.get("symbol")!=ticker or meta.get("exchangeTimezoneName")!="America/New_York":
+                raise ValueError("symbol/timezone mismatch")
+            if interval=="1m" and meta.get("exchangeDataDelayedBy",0)>0:
+                raise ValueError("explicit delayed data")
+            q=j["indicators"]["quote"][0]
+            out={}
+            for i,ts in enumerate(j["timestamp"]):
+                tm=datetime.fromtimestamp(ts,ET)
+                row={k:q[k][i] for k in ("open","high","low","close","volume")}
+                if not all(valid(row[k]) for k in ("open","high","low","close")): continue
+                if row["high"]<max(row["open"],row["close"]) or row["low"]>min(row["open"],row["close"]) or row["high"]/row["low"]>1.5: continue
+                if tm in out: raise ValueError("duplicated bars")
+                out[tm]=row
+            if not out: raise ValueError("empty chart")
+            return out
+        except Exception:
+            continue
+    raise RuntimeError(f"{ticker} {interval} chart unavailable")
+
+def sessions(d):
+    import exchange_calendars as xc
+    import pandas as pd
+    cal=xc.get_calendar("XNYS",start=str(d-timedelta(days=70)),end=str(d+timedelta(days=3)))
+    session=pd.Timestamp(d)
+    if not cal.is_session(session): return None
+    old=[x for x in cal.sessions_in_range(pd.Timestamp(d-timedelta(days=60)),session) if x<session][-20:]
+    if len(old)!=20: raise RuntimeError("insufficient session calendar")
+    return [x.date() for x in old],cal.session_close(old[-1]).to_pydatetime().astimezone(ET)
+
+def history(t,days):
+    daily={tm.date():row for tm,row in chart(t,"1d","3mo").items()}
+    bars=chart(t,"5m","60d")
+    if any(d not in daily for d in days): raise ValueError("missing prior daily bars")
+    five=[bars.get(at(d,9,30)) for d in days]
+    avg=None
+    if all(row and valid(row["volume"]) for row in five):
+        avg=sum(row["volume"] for row in five)/20
+    return daily[days[-1]]["close"],max(daily[d]["high"] for d in days),avg
+
+def signal(b,prev,hi20,avg5,completed):
+    """b maps minute index 0=09:30 to OHLCV; only completed contiguous bars count."""
+    n=min(60,completed)
+    if n<5 or any(i not in b for i in range(5)) or not valid(prev):return []
+    opening=b[0]["open"]
+    gap=(opening/prev-1)*100
+    if gap<8-1e-9: return []
+    signals=[]
+    if n>=15 and all(i in b for i in range(15)) and opening>hi20 and b[14]["close"]<opening:
+        signals.append(("PUT",15,gap,None,b[14]["close"]))
+    v=[b[i]["volume"] for i in range(5)]
+    if gap>=10-1e-9 and valid(avg5) and all(isinstance(x,(int,float)) and math.isfinite(x) and x>=0 for x in v):
+        rv=sum(v)/avg5
+        if rv>=10:
+            high=max(b[i]["high"] for i in range(5))
+            for i in range(5,n):
+                if i not in b:break # cannot certify first breakout if a minute is missing
+                if b[i]["close"]>high:
+                    signals.append(("CALL",i+1,gap,rv,b[i]["close"]))
+                    break
+    return signals
+
+def message(r,s,d):
+    direction,m,gap,rv,price=s
+    ts=at(d,9,30)+timedelta(minutes=m)
+    prefix=f"{'🔴' if direction=='PUT' else '🟢'} 财报观察｜{r['ticker']} {direction}\n"
+    header=f"{ts:%H:%M} ET / 北京{ts.astimezone(CN):%H:%M}｜高开{gap:.2f}%｜市值约{r['cap']/1e8:.0f}亿美元\n"
+    if direction=="PUT":
+        rule="开盘超前20日最高价，首15分钟收阴。\n历史：收盘方向正确28/38（73.7%）；30分钟27/38（71.1%）。"
+    else:
+        rule=f"首5分钟放量{rv:.1f}倍，首个分钟收盘突破首5分钟高点。\n历史：30分钟方向正确10/12（83.3%），小样本。"
+    return (prefix+header+rule+f"\n确认价{price:.2f}（非保证成交价）。SEC Item 2.02已披露业绩 {r['event']:%m-%d %H:%M} ET，需核对是否正式季度财报。\n"
+            "历史为正股方向，不是期权盈亏；以券商实时行情核对，不追迟到或冲突信号；仅提醒，不下单。")
+
+def send(msg):
+    url=os.getenv("DISCORD_WEBHOOK")
+    if not url:raise RuntimeError("Discord webhook not configured")
+    req=Request(url,data=json.dumps({"content":msg,"allowed_mentions":{"parse":[]}}).encode(),headers={"Content-Type":"application/json","User-Agent":UA},method="POST")
+    try:
+        with urlopen(req,timeout=8) as resp:
+            if not 200<=resp.status<300: raise RuntimeError("bad webhook response")
+    except Exception:
+        raise RuntimeError("Discord delivery failed; verify existing message before retry") from None
+    print(msg,flush=True)
+
+def wait_for(tm):
+    while now()<tm: time.sleep(min(5,max(0.1,(tm-now()).total_seconds())))
+
+def live():
+    d=now().date()
+    info=sessions(d)
+    if info is None:print("Market closed");return
+    days,prior_close=info
+    opening=at(d,9,30)
+    deadline=at(d,10,32)
+    if now()>=opening+timedelta(minutes=5):
+        raise RuntimeError("Workflow started too late for earnings monitoring")
+    stocks=universe()
+    wait_for(at(d,9,27))
+    # Include prior actual regular close (including half days), through today's opening.
+    candidates=earnings_candidates(stocks,prior_close,min(now(),opening))
+    wait_for(at(d,9,30))
+    candidates.update(earnings_candidates(stocks,prior_close,opening))
+    print(f"Earnings candidates: {','.join(sorted(candidates)) or 'none'}",flush=True)
+    if not candidates:return
+    def setup(t):
+        try:return t,history(t,days)
+        except Exception as e:
+            print(f"{t}: historical validation failed: {type(e).__name__}",flush=True)
+            return t,None
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        prepared={t:x for t,x in pool.map(setup,candidates) if x is not None}
+    if not prepared:raise RuntimeError("Earnings symbols but no usable history")
+    active=dict(prepared);sent=set();missed=set();had_prices=set();coverage_errors=set()
+    while now()<deadline and active:
+        wait_for(opening+timedelta(minutes=5,seconds=5))
+        def fetch(t):
+            fetched_at=now()
+            try:
+                bt=chart(t,"1m","5d")
+                completed=math.floor((fetched_at-opening-timedelta(seconds=5)).total_seconds()/60)
+                return t,{int((tm-opening).total_seconds()//60):bar for tm,bar in bt.items() if tm.date()==d and 0<=(tm-opening).total_seconds()<3600},completed
+            except Exception:return t,None,0
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            view=list(pool.map(fetch,list(active)))
+        for t,b,completed in view:
+            if not b or 0 not in b:continue
+            had_prices.add(t)
+            prev,hi,avg=active[t]
+            gap=(b[0]["open"]/prev-1)*100
+            if gap<8-1e-9:
+                active.pop(t);continue
+            if gap>=10-1e-9 and not valid(avg):
+                coverage_errors.add(t)
+                print(f"{t}: missing 20-session first-five-minute volume; CALL unavailable",flush=True)
+            for s in signal(b,prev,hi,avg,completed):
+                key=(t,s[0])
+                if key in sent or key in missed:continue
+                tm=opening+timedelta(minutes=s[1])
+                if now()-tm>MAX_DELAY:
+                    missed.add(key);print(f"{t} {s[0]} stale; not sent",flush=True);continue
+                send(message(candidates[t],s,d));sent.add(key)
+            put_done=completed>=15 and all(i in b for i in range(15))
+            call_done=(gap<10-1e-9 or not valid(avg) or (t,"CALL") in sent or (t,"CALL") in missed
+                       or (completed>=60 and all(i in b for i in range(60))))
+            if put_done and call_done:active.pop(t,None)
+        if active:time.sleep(12)
+    print(f"Coverage: {len(had_prices)}/{len(prepared)} prepared, {len(sent)} sent, {len(missed)} stale skipped",flush=True)
+    if len(had_prices)<len(prepared) or missed or len(prepared)<len(candidates) or active or coverage_errors:
+        raise RuntimeError("Incomplete or late earnings coverage; inspect log")
+
+def self_test():
+    d=date(2026,12,28); opening=at(d,9,30)
+    def bar(o,c,h=None,v=2000):return {"open":o,"close":c,"high":max(o,c) if h is None else h,"low":min(o,c),"volume":v}
+    b={i:bar(110,110.5,111) for i in range(15)}
+    b[5]=bar(110.5,111.2,111.4); b[14]=bar(110,109,110)
+    assert signal(b,100,109,1000,5)==[]
+    assert [x[:2] for x in signal(b,100,109,1000,6)]==[("CALL",6)]
+    assert [x[:2] for x in signal(b,100,109,1000,15)]==[("PUT",15),("CALL",6)]
+    assert signal(b,100,120,1001,15)==[]
+    assert [x[0] for x in signal(b,100,109,None,15)]==["PUT"]
+    missing={i:v for i,v in b.items() if i!=5}
+    assert signal(missing,100,109,1000,15)==[]
+    assert not signal(b,105,110,1000,15)
+    j={"form":["8-K","8-K","8-K"],"items":["2.02","2.02","8.01"],"acceptanceDateTime":["2026-12-24T18:01:00Z","2026-12-28T14:31:00Z","2026-12-28T12:00:00Z"]}
+    assert event_in_window(j,at(date(2026,12,24),13,0),opening)==at(date(2026,12,24),13,1)
+    msg=message({"ticker":"TEST","cap":1e11,"event":opening},signal(b,100,109,1000,15)[0],d)
+    assert "28/38" in msg and "22:45" in msg
+    print("Self-test passed: thresholds, completed bars, first breakout, missing data, events and message.")
+
+def smoke():
+    stocks=universe()
+    r=next(x for x in stocks if x["ticker"]=="AAPL")
+    j=json.loads(read(f"{SEC_ROOT}CIK{r['cik']:010}.json",True))
+    assert "filings" in j and "recent" in j["filings"]
+    d=now().date()
+    while sessions(d) is None:d-=timedelta(days=1)
+    days,_=sessions(d)
+    prev,hi,avg=history("AAPL",days)
+    assert valid(prev) and valid(hi) and valid(avg)
+    assert chart("AAPL","1m","5d")
+    print(f"Smoke passed: SEC/AAPL, {len(stocks)} cap universe, Yahoo daily & 5m/1m, 20-session average={avg:.0f}; no Discord.")
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--mode",choices=["self-test","smoke","notify"],default="self-test")
+    mode=p.parse_args().mode
+    {"self-test":self_test,"smoke":smoke,"notify":live}[mode]()
