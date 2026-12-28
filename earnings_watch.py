@@ -177,7 +177,57 @@ def signal(b,prev,hi20,avg5,completed,cap):
                     break
     return signals
 
-def message(r,s,d):
+def risk_levels(s,b):
+    direction,m,_,_,entry=s
+    # Structural reference, not a backtested stop or executable option quote.
+    stop=max(b[i]["high"] for i in range(15)) if direction=="PUT" else min(b[i]["low"] for i in range(5))
+    return entry,stop,abs(stop/entry-1)*100
+
+def chart_png(r,s,d,b):
+    # Draw only information available as of confirmation; no future candles.
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+    direction,m,_,_,_=s
+    entry,stop,risk=risk_levels(s,b)
+    fig,ax=plt.subplots(figsize=(8.2,4.8),dpi=145)
+    bg="#101827"; fig.patch.set_facecolor(bg); ax.set_facecolor(bg)
+    width=15 if direction=="PUT" else 5
+    ax.axvspan(-.5,width-.5,color="#8395b1",alpha=.14)
+    for i in range(m):
+        row=b[i]; o,c,h,l=(row[k] for k in ("open","close","high","low"))
+        color="#36cba0" if c>=o else "#ff6879"
+        ax.vlines(i,l,h,color=color,lw=1.25)
+        if o==c: ax.hlines(c,i-.30,i+.30,color=color,lw=2)
+        else: ax.add_patch(Rectangle((i-.30,min(o,c)),.60,abs(c-o),color=color))
+    ax.axhline(entry,color="#5cbdff",lw=1.6,ls="--",label=f"Entry ref  ${entry:.2f}")
+    ax.axhline(stop,color="#ffbd60",lw=1.6,ls="--",label=f"Risk stop ref  ${stop:.2f}")
+    if direction=="CALL":
+        ax.axhline(max(b[i]["high"] for i in range(5)),color="#a9aeca",lw=1,ls=":",label="First 5m high")
+    ax.scatter(m-.5,entry,s=70,marker="v" if direction=="PUT" else "^",color="#5cbdff",zorder=5)
+    ax.set_xlim(-.7,m+1.5)
+    low=min(stop,entry,*(b[i]["low"] for i in range(m)))
+    high=max(stop,entry,*(b[i]["high"] for i in range(m)))
+    pad=max((high-low)*.12,entry*.001)
+    ax.set_ylim(low-pad,high+pad)
+    ticks=sorted(set(range(0,m, max(5, math.ceil(m/6))))|{m})
+    ax.set_xticks([i-.5 for i in ticks],[(at(d,9,30)+timedelta(minutes=i)).strftime("%H:%M") for i in ticks])
+    ax.tick_params(colors="#d7e3f5",labelsize=10)
+    ax.grid(axis="y",alpha=.15,color="#a9b8cf")
+    for spine in ax.spines.values(): spine.set_color("#41516c")
+    ts=at(d,9,30)+timedelta(minutes=m)
+    ax.set_title(f"{r['ticker']}  |  {direction}  |  {d}  {ts:%H:%M} ET",color="#f3f7ff",fontsize=15,fontweight="bold",loc="left",pad=12)
+    ax.set_xlabel(f"1-minute completed candles  |  shaded: first {width}m  |  stop distance {risk:.2f}%",color="#d7e3f5",fontsize=10)
+    leg=ax.legend(loc="best",facecolor=bg,edgecolor="#41516c",labelcolor="#f3f7ff",fontsize=10)
+    fig.text(.5,.025,"Reference underlying prices only; stop not backtested. No future candles.",color="#a9b8cf",ha="center",fontsize=9)
+    fig.tight_layout(rect=(0,.055,1,1))
+    buf=io.BytesIO()
+    try: fig.savefig(buf,format="png",facecolor=bg)
+    finally: plt.close(fig)
+    return buf.getvalue()
+
+def message(r,s,d,b):
     direction,m,gap,rv,price=s
     ts=at(d,9,30)+timedelta(minutes=m)
     prefix=f"{'🔴' if direction=='PUT' else '🟢'} 财报观察｜{r['ticker']} {direction}\n"
@@ -186,13 +236,30 @@ def message(r,s,d):
         rule="市值≥2000亿美元，高开≥8%，开盘超前20日最高价，首15分钟收阴。\n当天平仓观察，不留隔夜。历史：30分钟与收盘方向均正确17/20（85%）；次日10/20（50%）。小样本。"
     else:
         rule=f"市值≥1000亿美元，高开≥10%，首5分钟放量{rv:.1f}倍，首个分钟收盘突破首5分钟高点。\n历史：30分钟方向正确10/12（83.3%），小样本。"
-    return (prefix+header+rule+f"\n确认价{price:.2f}（非保证成交价）。SEC Item 2.02已披露业绩 {r['event']:%m-%d %H:%M} ET，需核对是否正式季度财报。\n"
+    entry,stop,risk=risk_levels(s,b)
+    stop_basis="首15分钟最高价" if direction=="PUT" else "首5分钟最低价"
+    return (prefix+header+rule+f"\n入场参考：${entry:.2f}（信号K收盘）｜止损参考：${stop:.2f}（{stop_basis}，距离{risk:.2f}%）。\n止损仅为结构参考、未经回测；是正股点位，不是期权价格。SEC Item 2.02已披露业绩 {r['event']:%m-%d %H:%M} ET，需核对是否正式季度财报。\n"
             "历史为正股方向，不是期权盈亏；以券商实时行情核对，不追迟到或冲突信号；仅提醒，不下单。")
 
-def send(msg):
+def webhook_request(url,msg,png=None):
+    payload={"content":msg,"allowed_mentions":{"parse":[]}}
+    if png is None:
+        data=json.dumps(payload).encode()
+        content_type="application/json"
+    else:
+        import uuid
+        boundary="earnings-"+uuid.uuid4().hex
+        payload["attachments"]=[{"id":0,"filename":"signal.png"}]
+        data=(f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n".encode()
+              +json.dumps(payload).encode()+f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"signal.png\"\r\nContent-Type: image/png\r\n\r\n".encode()
+              +png+f"\r\n--{boundary}--\r\n".encode())
+        content_type=f"multipart/form-data; boundary={boundary}"
+    return Request(url,data=data,headers={"Content-Type":content_type,"User-Agent":UA},method="POST")
+
+def send(msg,png=None):
     url=os.getenv("DISCORD_WEBHOOK")
     if not url:raise RuntimeError("Discord webhook not configured")
-    req=Request(url,data=json.dumps({"content":msg,"allowed_mentions":{"parse":[]}}).encode(),headers={"Content-Type":"application/json","User-Agent":UA},method="POST")
+    req=webhook_request(url,msg,png)
     try:
         with urlopen(req,timeout=8) as resp:
             if not 200<=resp.status<300: raise RuntimeError("bad webhook response")
@@ -308,7 +375,17 @@ def live():
                 tm=opening+timedelta(minutes=s[1])
                 if now()-tm>MAX_DELAY:
                     missed.add(key);print(f"{t} {s[0]} stale; not sent",flush=True);continue
-                send(message(candidates[t],s,d));sent.add(key)
+                msg=message(candidates[t],s,d,b)
+                try:
+                    png=chart_png(candidates[t],s,d,b)
+                except Exception as e:
+                    png=None
+                    coverage_errors.add(t)
+                    msg+="\n图表生成失败，请看文字点位。"
+                    print(f"{t}: chart failed: {type(e).__name__}",flush=True)
+                if now()-tm>MAX_DELAY:
+                    missed.add(key);print(f"{t} {s[0]} stale after chart; not sent",flush=True);continue
+                send(msg,png);sent.add(key)
             put_done=cap<PUT_CAP_MIN or (completed>=15 and all(i in b for i in range(15)))
             call_done=(gap<10-1e-9 or not valid(avg) or (t,"CALL") in sent or (t,"CALL") in missed
                        or (completed>=60 and all(i in b for i in range(60))))
@@ -337,11 +414,28 @@ def self_test():
     assert not signal(b,105,110,1000,15,PUT_CAP_MIN)
     j={"form":["8-K","8-K","8-K"],"items":["2.02","2.02","8.01"],"acceptanceDateTime":["2026-12-24T18:01:00Z","2026-12-28T14:31:00Z","2026-12-28T12:00:00Z"]}
     assert event_in_window(j,at(date(2026,12,24),13,0),opening)==at(date(2026,12,24),13,1)
-    msg=message({"ticker":"TEST","cap":PUT_CAP_MIN,"event":opening},signal(b,100,109,1000,15,PUT_CAP_MIN)[0],d)
+    msg=message({"ticker":"TEST","cap":PUT_CAP_MIN,"event":opening},signal(b,100,109,1000,15,PUT_CAP_MIN)[0],d,b)
     assert "17/20" in msg and "22:45" in msg and "不留隔夜" in msg
-    call_msg=message({"ticker":"TEST","cap":CAP_MIN,"event":opening},signal(b,100,109,1000,15,CAP_MIN)[0],d)
+    call_msg=message({"ticker":"TEST","cap":CAP_MIN,"event":opening},signal(b,100,109,1000,15,CAP_MIN)[0],d,b)
     assert "10/12" in call_msg and "1000亿美元" in call_msg
-    print("Self-test passed: thresholds, completed bars, first breakout, missing data, events and message.")
+    from email.parser import BytesParser
+    from email.policy import default
+    for sig in signal(b,100,109,1000,15,PUT_CAP_MIN):
+        dr,m,_,_,price=sig
+        rr={"ticker":"TEST","cap":PUT_CAP_MIN,"event":opening}
+        entry,stop,risk=risk_levels(sig,b)
+        assert entry==price and risk>0
+        assert stop==(111.4 if dr=="PUT" else 110)
+        png=chart_png(rr,sig,d,b)
+        assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png)>1000
+        msg=message(rr,sig,d,b)
+        assert f"${entry:.2f}" in msg and f"${stop:.2f}" in msg
+        req=webhook_request("https://example.invalid/webhook",msg,png)
+        parsed=BytesParser(policy=default).parsebytes(("Content-Type: "+req.get_header("Content-type")+"\r\n\r\n").encode()+req.data)
+        parts=list(parsed.iter_parts())
+        assert len(parts)==2 and json.loads(parts[0].get_payload(decode=True))["content"]==msg
+        assert parts[1].get_payload(decode=True)==png
+    print("Self-test passed: thresholds, completed bars, first breakout, missing data, events, levels, PNG and multipart payload.")
 
 def smoke():
     stocks=universe()
