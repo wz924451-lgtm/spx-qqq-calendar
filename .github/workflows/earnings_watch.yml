@@ -25,9 +25,12 @@ jobs:
       - run: python earnings_watch.py --mode self-test
       - name: Data smoke test (no Discord)
         if: github.event_name != 'schedule'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python earnings_watch.py --mode smoke
       - name: Earnings watch (only scheduled first attempt)
         if: github.event_name == 'schedule' && github.run_attempt == 1
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python earnings_watch.py --mode notify
