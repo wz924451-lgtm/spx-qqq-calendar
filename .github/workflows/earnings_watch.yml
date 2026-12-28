@@ -1,7 +1,7 @@
 name: Large-cap earnings opening alerts
 "on":
   schedule:
-    - cron: "15 9 * * 1-5"
+    - cron: "10 8 * * 1-5"
       timezone: America/New_York
   workflow_dispatch:
   push:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   earnings:
     runs-on: ubuntu-latest
-    timeout-minutes: 85
+    timeout-minutes: 170
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
