@@ -233,12 +233,20 @@ def message(r,s,d,b):
     prefix=f"{'🔴' if direction=='PUT' else '🟢'} 财报观察｜{r['ticker']} {direction}\n"
     header=f"{ts:%H:%M} ET / 北京{ts.astimezone(CN):%H:%M}｜高开{gap:.2f}%｜市值约{r['cap']/1e8:.0f}亿美元\n"
     if direction=="PUT":
-        rule="市值≥2000亿美元，高开≥8%，开盘超前20日最高价，首15分钟收阴。\n当天平仓观察，不留隔夜。历史：30分钟与收盘方向均正确17/20（85%）；次日10/20（50%）。小样本。"
+        rule="市值≥2000亿美元，高开≥8%，开盘超前20日最高价，首15分钟收阴。"
+        instrument="工具：正股融券做空观察（需可借券）；若用期权为买PUT，未回测期权收益。"
+        hold=45
+        stats="45分钟19/21（90.5%）；30分钟18/21（85.7%）；收盘18/21（85.7%）。当天平仓观察，不留隔夜。"
     else:
-        rule=f"市值≥1000亿美元，高开≥10%，首5分钟放量{rv:.1f}倍，首个分钟收盘突破首5分钟高点。\n历史：30分钟方向正确10/12（83.3%），小样本。"
+        rule=f"市值≥1000亿美元，高开≥10%，首5分钟放量{rv:.1f}倍，首个分钟收盘突破首5分钟高点。"
+        instrument="工具：正股买入做多观察；若用期权为买CALL，未回测期权收益。"
+        hold=120
+        stats="120分钟11/12（91.7%）；30分钟10/12（83.3%）；收盘8/12（66.7%）。"
+    exit_ts=ts+timedelta(minutes=hold)
+    duration=f"持有参考：信号后{hold}分钟｜{exit_ts:%H:%M} ET / 北京{exit_ts.astimezone(CN):%m-%d %H:%M}观察平仓（该批小样本内最高正股方向正确率）。\n历史：{stats}"
     entry,stop,risk=risk_levels(s,b)
     stop_basis="首15分钟最高价" if direction=="PUT" else "首5分钟最低价"
-    return (prefix+header+rule+f"\n入场参考：${entry:.2f}（信号K收盘）｜止损参考：${stop:.2f}（{stop_basis}，距离{risk:.2f}%）。\n止损仅为结构参考、未经回测；是正股点位，不是期权价格。SEC Item 2.02已披露业绩 {r['event']:%m-%d %H:%M} ET，需核对是否正式季度财报。\n"
+    return (prefix+header+rule+"\n"+instrument+"\n"+duration+f"\n入场参考：${entry:.2f}（信号K收盘）｜止损参考：${stop:.2f}（{stop_basis}，距离{risk:.2f}%）。\n止损仅为结构参考、未经回测；是正股点位，不是期权价格。SEC Item 2.02已披露业绩 {r['event']:%m-%d %H:%M} ET，需核对是否正式季度财报。\n"
             "历史为正股方向，不是期权盈亏；以券商实时行情核对，不追迟到或冲突信号；仅提醒，不下单。")
 
 def webhook_request(url,msg,png=None):
@@ -415,9 +423,9 @@ def self_test():
     j={"form":["8-K","8-K","8-K"],"items":["2.02","2.02","8.01"],"acceptanceDateTime":["2026-12-24T18:01:00Z","2026-12-28T14:31:00Z","2026-12-28T12:00:00Z"]}
     assert event_in_window(j,at(date(2026,12,24),13,0),opening)==at(date(2026,12,24),13,1)
     msg=message({"ticker":"TEST","cap":PUT_CAP_MIN,"event":opening},signal(b,100,109,1000,15,PUT_CAP_MIN)[0],d,b)
-    assert "17/20" in msg and "22:45" in msg and "不留隔夜" in msg
+    assert all(x in msg for x in ("19/21","90.5%","22:45","10:30 ET","北京12-28 23:30","45分钟","正股融券做空","买PUT","不留隔夜","未回测期权收益"))
     call_msg=message({"ticker":"TEST","cap":CAP_MIN,"event":opening},signal(b,100,109,1000,15,CAP_MIN)[0],d,b)
-    assert "10/12" in call_msg and "1000亿美元" in call_msg
+    assert all(x in call_msg for x in ("11/12","91.7%","10/12","120分钟","11:36 ET","北京12-29 00:36","正股买入做多","买CALL","1000亿美元","未回测期权收益"))
     from email.parser import BytesParser
     from email.policy import default
     for sig in signal(b,100,109,1000,15,PUT_CAP_MIN):
