@@ -26,6 +26,7 @@ CAP_URL = "https://raw.githubusercontent.com/MeridianAlgo/TickerAtlas/main/data/
 SEC_MAP = "https://www.sec.gov/files/company_tickers.json"
 SEC_ROOT = "https://data.sec.gov/submissions/"
 CAP_MIN = 100_000_000_000
+PUT_CAP_MIN = 200_000_000_000
 MAX_DELAY = timedelta(minutes=3)
 SEC_LOCK = threading.Lock()
 SEC_NEXT = 0.0
@@ -154,15 +155,15 @@ def history(t,days):
         avg=sum(row["volume"] for row in five)/20
     return daily[days[-1]]["close"],max(daily[d]["high"] for d in days),avg
 
-def signal(b,prev,hi20,avg5,completed):
+def signal(b,prev,hi20,avg5,completed,cap):
     """b maps minute index 0=09:30 to OHLCV; only completed contiguous bars count."""
     n=min(60,completed)
-    if n<5 or any(i not in b for i in range(5)) or not valid(prev):return []
+    if n<5 or any(i not in b for i in range(5)) or not valid(prev) or not valid(cap) or cap<CAP_MIN:return []
     opening=b[0]["open"]
     gap=(opening/prev-1)*100
     if gap<8-1e-9: return []
     signals=[]
-    if n>=15 and all(i in b for i in range(15)) and opening>hi20 and b[14]["close"]<opening:
+    if cap>=PUT_CAP_MIN and n>=15 and all(i in b for i in range(15)) and opening>hi20 and b[14]["close"]<opening:
         signals.append(("PUT",15,gap,None,b[14]["close"]))
     v=[b[i]["volume"] for i in range(5)]
     if gap>=10-1e-9 and valid(avg5) and all(isinstance(x,(int,float)) and math.isfinite(x) and x>=0 for x in v):
@@ -182,9 +183,9 @@ def message(r,s,d):
     prefix=f"{'🔴' if direction=='PUT' else '🟢'} 财报观察｜{r['ticker']} {direction}\n"
     header=f"{ts:%H:%M} ET / 北京{ts.astimezone(CN):%H:%M}｜高开{gap:.2f}%｜市值约{r['cap']/1e8:.0f}亿美元\n"
     if direction=="PUT":
-        rule="开盘超前20日最高价，首15分钟收阴。\n历史：收盘方向正确28/38（73.7%）；30分钟27/38（71.1%）。"
+        rule="市值≥2000亿美元，高开≥8%，开盘超前20日最高价，首15分钟收阴。\n当天平仓观察，不留隔夜。历史：30分钟与收盘方向均正确17/20（85%）；次日10/20（50%）。小样本。"
     else:
-        rule=f"首5分钟放量{rv:.1f}倍，首个分钟收盘突破首5分钟高点。\n历史：30分钟方向正确10/12（83.3%），小样本。"
+        rule=f"市值≥1000亿美元，高开≥10%，首5分钟放量{rv:.1f}倍，首个分钟收盘突破首5分钟高点。\n历史：30分钟方向正确10/12（83.3%），小样本。"
     return (prefix+header+rule+f"\n确认价{price:.2f}（非保证成交价）。SEC Item 2.02已披露业绩 {r['event']:%m-%d %H:%M} ET，需核对是否正式季度财报。\n"
             "历史为正股方向，不是期权盈亏；以券商实时行情核对，不追迟到或冲突信号；仅提醒，不下单。")
 
@@ -295,19 +296,20 @@ def live():
             had_prices.add(t)
             prev,hi,avg=active[t]
             gap=(b[0]["open"]/prev-1)*100
-            if gap<8-1e-9:
+            cap=candidates[t]['cap']
+            if gap<8-1e-9 or (cap<PUT_CAP_MIN and gap<10-1e-9):
                 active.pop(t);continue
             if gap>=10-1e-9 and not valid(avg):
                 coverage_errors.add(t)
                 print(f"{t}: missing 20-session first-five-minute volume; CALL unavailable",flush=True)
-            for s in signal(b,prev,hi,avg,completed):
+            for s in signal(b,prev,hi,avg,completed,cap):
                 key=(t,s[0])
                 if key in sent or key in missed:continue
                 tm=opening+timedelta(minutes=s[1])
                 if now()-tm>MAX_DELAY:
                     missed.add(key);print(f"{t} {s[0]} stale; not sent",flush=True);continue
                 send(message(candidates[t],s,d));sent.add(key)
-            put_done=completed>=15 and all(i in b for i in range(15))
+            put_done=cap<PUT_CAP_MIN or (completed>=15 and all(i in b for i in range(15)))
             call_done=(gap<10-1e-9 or not valid(avg) or (t,"CALL") in sent or (t,"CALL") in missed
                        or (completed>=60 and all(i in b for i in range(60))))
             if put_done and call_done:active.pop(t,None)
@@ -321,18 +323,24 @@ def self_test():
     def bar(o,c,h=None,v=2000):return {"open":o,"close":c,"high":max(o,c) if h is None else h,"low":min(o,c),"volume":v}
     b={i:bar(110,110.5,111) for i in range(15)}
     b[5]=bar(110.5,111.2,111.4); b[14]=bar(110,109,110)
-    assert signal(b,100,109,1000,5)==[]
-    assert [x[:2] for x in signal(b,100,109,1000,6)]==[("CALL",6)]
-    assert [x[:2] for x in signal(b,100,109,1000,15)]==[("PUT",15),("CALL",6)]
-    assert signal(b,100,120,1001,15)==[]
-    assert [x[0] for x in signal(b,100,109,None,15)]==["PUT"]
+    assert signal(b,100,109,1000,5,PUT_CAP_MIN)==[]
+    assert [x[:2] for x in signal(b,100,109,1000,6,PUT_CAP_MIN)]==[("CALL",6)]
+    assert [x[:2] for x in signal(b,100,109,1000,15,PUT_CAP_MIN)]==[("PUT",15),("CALL",6)]
+    assert [x[:2] for x in signal(b,100,109,1000,15,PUT_CAP_MIN-1)]==[("CALL",6)]
+    assert [x[:2] for x in signal(b,100,109,1000,15,CAP_MIN)]==[("CALL",6)]
+    assert signal(b,100,109,1000,15,CAP_MIN-1)==[]
+    assert signal(b,100,120,1001,15,PUT_CAP_MIN)==[]
+    assert [x[0] for x in signal(b,100,109,None,15,PUT_CAP_MIN)]==["PUT"]
+    assert signal(b,100,109,None,15,PUT_CAP_MIN-1)==[]
     missing={i:v for i,v in b.items() if i!=5}
-    assert signal(missing,100,109,1000,15)==[]
-    assert not signal(b,105,110,1000,15)
+    assert signal(missing,100,109,1000,15,PUT_CAP_MIN)==[]
+    assert not signal(b,105,110,1000,15,PUT_CAP_MIN)
     j={"form":["8-K","8-K","8-K"],"items":["2.02","2.02","8.01"],"acceptanceDateTime":["2026-12-24T18:01:00Z","2026-12-28T14:31:00Z","2026-12-28T12:00:00Z"]}
     assert event_in_window(j,at(date(2026,12,24),13,0),opening)==at(date(2026,12,24),13,1)
-    msg=message({"ticker":"TEST","cap":1e11,"event":opening},signal(b,100,109,1000,15)[0],d)
-    assert "28/38" in msg and "22:45" in msg
+    msg=message({"ticker":"TEST","cap":PUT_CAP_MIN,"event":opening},signal(b,100,109,1000,15,PUT_CAP_MIN)[0],d)
+    assert "17/20" in msg and "22:45" in msg and "不留隔夜" in msg
+    call_msg=message({"ticker":"TEST","cap":CAP_MIN,"event":opening},signal(b,100,109,1000,15,CAP_MIN)[0],d)
+    assert "10/12" in call_msg and "1000亿美元" in call_msg
     print("Self-test passed: thresholds, completed bars, first breakout, missing data, events and message.")
 
 def smoke():
