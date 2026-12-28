@@ -1,0 +1,33 @@
+name: Large-cap earnings opening alerts
+"on":
+  schedule:
+    - cron: "15 9 * * 1-5"
+      timezone: America/New_York
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [earnings_watch.py, .github/workflows/earnings_watch.yml]
+permissions:
+  contents: read
+concurrency:
+  group: large-cap-earnings-${{ github.event_name }}
+  cancel-in-progress: false
+jobs:
+  earnings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -q 'exchange-calendars>=4.7,<5'
+      - run: python earnings_watch.py --mode self-test
+      - name: Data smoke test (no Discord)
+        if: github.event_name != 'schedule'
+        run: python earnings_watch.py --mode smoke
+      - name: Earnings watch (only scheduled first attempt)
+        if: github.event_name == 'schedule' && github.run_attempt == 1
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python earnings_watch.py --mode notify
