@@ -9,18 +9,13 @@ name: SPX calendar research
       timezone: 'America/New_York'
     - cron: '0 11 * * 1-5'
       timezone: 'America/New_York'
-    # Premarket snapshot at 09:25; late jobs after 09:30 do not notify.
-    - cron: '25 9 * * 1-5'
+    # Start one bounded watcher early to absorb GitHub scheduler queue delay.
+    # It waits in ET for 09:25 / 09:37 / 09:47 / 10:02 / 10:17.
+    - cron: '5 8 * * 1-5'
       timezone: 'America/New_York'
-    # 5 / 15 / 30 / 45-minute completed opening snapshots; ET handles DST.
-    - cron: '37 9 * * 1-5'
-      timezone: 'America/New_York'
-    - cron: '47 9 * * 1-5'
-      timezone: 'America/New_York'
-    - cron: '2 10 * * 1-5'
-      timezone: 'America/New_York'
-    - cron: '17 10 * * 1-5'
-      timezone: 'America/New_York'
+  push:
+    branches: [main]
+    paths: [qqq_gap_watch.py, .github/workflows/spx_calendar.yml]
   workflow_dispatch:
     inputs:
       mode:
@@ -40,7 +35,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   calendar:
-    if: github.event.schedule != '25 9 * * 1-5' && github.event.schedule != '37 9 * * 1-5' && github.event.schedule != '47 9 * * 1-5' && github.event.schedule != '2 10 * * 1-5' && github.event.schedule != '17 10 * * 1-5' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'gap-preview' && inputs.mode != 'gap-premarket-preview')
+    if: (github.event_name == 'schedule' && github.event.schedule != '5 8 * * 1-5') || (github.event_name == 'workflow_dispatch' && inputs.mode != 'gap-preview' && inputs.mode != 'gap-premarket-preview')
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -111,9 +106,9 @@ jobs:
 
 
   gap-watch:
-    if: github.event.schedule == '25 9 * * 1-5' || github.event.schedule == '37 9 * * 1-5' || github.event.schedule == '47 9 * * 1-5' || github.event.schedule == '2 10 * * 1-5' || github.event.schedule == '17 10 * * 1-5' || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'self-test' || inputs.mode == 'gap-preview' || inputs.mode == 'gap-premarket-preview'))
+    if: github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule == '5 8 * * 1-5') || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'self-test' || inputs.mode == 'gap-preview' || inputs.mode == 'gap-premarket-preview'))
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 170
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -121,11 +116,10 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt 'lxml>=5,<7'
       - run: python qqq_gap_watch.py --self-test
-      - name: Opening gap alert or preview
-        if: github.event_name == 'schedule' || inputs.mode == 'gap-preview' || inputs.mode == 'gap-premarket-preview'
+      - name: Opening event watcher (first scheduled attempt) or manual preview
+        if: (github.event_name == 'schedule' && github.run_attempt == 1) || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'gap-preview' || inputs.mode == 'gap-premarket-preview'))
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          SCHEDULE: ${{ github.event.schedule }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_MODE: ${{ inputs.mode }}
         run: |
@@ -135,13 +129,5 @@ jobs:
             python qqq_gap_watch.py --stage "$stage" --force-context
             exit
           fi
-          case "$SCHEDULE" in
-            '25 9 * * 1-5') stage=0 ;;
-            '37 9 * * 1-5') stage=5 ;;
-            '47 9 * * 1-5') stage=15 ;;
-            '2 10 * * 1-5') stage=30 ;;
-            '17 10 * * 1-5') stage=45 ;;
-            *) exit 0 ;;
-          esac
-          python qqq_gap_watch.py --stage "$stage" --notify
+          python -u qqq_gap_watch.py --watch --notify
 
