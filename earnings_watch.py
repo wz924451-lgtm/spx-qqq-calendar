@@ -155,6 +155,33 @@ def history(t,days):
         avg=sum(row["volume"] for row in five)/20
     return daily[days[-1]]["close"],max(daily[d]["high"] for d in days),avg
 
+def opening_watch(b,prev,hi20,avg5,completed,cap):
+    """Opening-price screen only. It is not a trading signal."""
+    if completed<1 or 0 not in b or not valid(prev) or not valid(cap) or not valid(b[0]["open"]):
+        return []
+    opening=b[0]["open"]
+    gap=(opening/prev-1)*100
+    sides=[]
+    if cap>=PUT_CAP_MIN and gap>=8-1e-9 and valid(hi20) and opening>hi20:
+        sides.append("PUT")
+    if cap>=CAP_MIN and gap>=10-1e-9 and valid(avg5):
+        sides.append("CALL")
+    return sides
+
+def opening_message(r,sides,d,opening,prev,hi20):
+    op=at(d,9,30)
+    gap=(opening/prev-1)*100
+    msg=(f"🟡 财报开盘候选｜{r['ticker']}（{' / '.join(sides)}）\n"
+         f"{op:%H:%M} ET / 北京{op.astimezone(CN):%H:%M}开盘价 ${opening:.2f}｜高开{gap:.2f}%｜市值约{r['cap']/1e8:.0f}亿美元\n"
+         "仅候选观察，尚未确认入场，不提前下单。")
+    if "PUT" in sides:
+        tm=at(d,9,45)
+        msg+=f"\n🔴 PUT候选：已高开≥8%、开盘超过前20日高点${hi20:.2f}；等{tm:%H:%M} ET（北京{tm.astimezone(CN):%H:%M}）首15分钟收阴才正式提醒。"
+    if "CALL" in sides:
+        tm=at(d,9,36)
+        msg+=f"\n🟢 CALL候选：已高开≥10%；等首5分钟放量≥10倍且1分钟收盘突破首5分钟高点，最早{tm:%H:%M} ET（北京{tm.astimezone(CN):%H:%M}）确认。"
+    return msg+"\n正式确认后再发K线图、正股入场/止损参考和持有时间。"
+
 def signal(b,prev,hi20,avg5,completed,cap):
     """b maps minute index 0=09:30 to OHLCV; only completed contiguous bars count."""
     n=min(60,completed)
@@ -355,8 +382,9 @@ def live():
         prepared={t:x for t,x in pool.map(setup,candidates) if x is not None}
     if not prepared:raise RuntimeError("Earnings symbols but no usable history")
     active=dict(prepared);sent=set();missed=set();had_prices=set();coverage_errors=set()
+    prechecked=set();pre_sent=set();pre_missed=set()
     while now()<deadline and active:
-        wait_for(opening+timedelta(minutes=5,seconds=5))
+        wait_for(opening+timedelta(minutes=1,seconds=5))
         def fetch(t):
             fetched_at=now()
             try:
@@ -367,11 +395,27 @@ def live():
         with ThreadPoolExecutor(max_workers=5) as pool:
             view=list(pool.map(fetch,list(active)))
         for t,b,completed in view:
-            if not b or 0 not in b:continue
+            if not b or 0 not in b or completed<1:continue
             had_prices.add(t)
             prev,hi,avg=active[t]
             gap=(b[0]["open"]/prev-1)*100
             cap=candidates[t]['cap']
+            if t not in prechecked:
+                prechecked.add(t)
+                sides=opening_watch(b,prev,hi,avg,completed,cap)
+                if sides:
+                    # Before completion of the first five-minute bar; never
+                    # send a late opening watch after formal-entry monitoring begins.
+                    if now()<opening+timedelta(minutes=5):
+                        try:
+                            send(opening_message(candidates[t],sides,d,b[0]["open"],prev,hi))
+                            pre_sent.add(t)
+                        except Exception:
+                            pre_missed.add(t)
+                            print(f"{t}: opening watch delivery failed; continuing formal signal monitoring",flush=True)
+                    else:
+                        pre_missed.add(t)
+                        print(f"{t}: opening watch too late; continuing formal signal monitoring",flush=True)
             if gap<8-1e-9 or (cap<PUT_CAP_MIN and gap<10-1e-9):
                 active.pop(t);continue
             if gap>=10-1e-9 and not valid(avg):
@@ -399,15 +443,68 @@ def live():
                        or (completed>=60 and all(i in b for i in range(60))))
             if put_done and call_done:active.pop(t,None)
         if active:time.sleep(12)
-    print(f"Coverage: {len(had_prices)}/{len(prepared)} prepared, {len(sent)} sent, {len(missed)} stale skipped",flush=True)
-    if len(had_prices)<len(prepared) or missed or len(prepared)<len(candidates) or active or coverage_errors:
+    print(f"Coverage: {len(had_prices)}/{len(prepared)} prepared, {len(pre_sent)} opening watches sent, {len(pre_missed)} opening watches missed, {len(sent)} formal signals sent, {len(missed)} stale skipped",flush=True)
+    if len(had_prices)<len(prepared) or missed or pre_missed or len(prepared)<len(candidates) or active or coverage_errors:
         raise RuntimeError("Incomplete or late earnings coverage; inspect log")
+
+def self_test_opening_flow():
+    """No network: verify order, deduplication, and late-watch behavior."""
+    from unittest.mock import patch
+    import sys
+    d=date(2026,12,28)
+    opening=at(d,9,30)
+    b={i:{"open":110,"close":110.5,"high":111,"low":110,"volume":2000} for i in range(15)}
+    b[5]={"open":110.5,"close":111.2,"high":111.4,"low":110.5,"volume":2000}
+    b[14]={"open":110,"close":109,"high":110,"low":109,"volume":2000}
+    bars={opening+timedelta(minutes=i):v for i,v in b.items()}
+    row={"ticker":"TEST","cap":PUT_CAP_MIN,"event":opening-timedelta(hours=1)}
+    for late in (False,True):
+        current=[opening-timedelta(minutes=1)]
+        delivered=[]
+        def wait(tm):
+            current[0]=max(current[0],tm)
+        def candidates(*args):
+            if late:wait(opening+timedelta(minutes=5,seconds=5))
+            return {"TEST":row}
+        def sleep(seconds):current[0]+=timedelta(seconds=seconds)
+        def fake_send(msg,png=None):delivered.append((current[0],msg,png))
+        with patch.multiple(sys.modules[__name__],now=lambda:current[0],sessions=lambda d:([],opening-timedelta(days=1)),
+                            cached_candidates=candidates,history=lambda *args:(100,109,1000),chart=lambda *args:bars,
+                            wait_for=wait,send=fake_send,chart_png=lambda *args:b"test"),patch.object(time,"sleep",sleep):
+            if late:
+                try:
+                    live()
+                except RuntimeError as e:
+                    assert "Incomplete or late" in str(e)
+                else:
+                    raise AssertionError("late opening-watch failure must be logged")
+            else:
+                live()
+        if late:
+            assert len(delivered)==2 and all("财报观察" in msg for _,msg,_ in delivered)
+        else:
+            assert len(delivered)==3
+            assert "开盘候选" in delivered[0][1] and delivered[0][2] is None
+            assert delivered[0][0]<opening+timedelta(minutes=5)
+            assert "CALL" in delivered[1][1] and "财报观察" in delivered[1][1] and delivered[1][2]==b"test"
+            assert "PUT" in delivered[2][1] and "财报观察" in delivered[2][1] and delivered[2][2]==b"test"
 
 def self_test():
     d=date(2026,12,28); opening=at(d,9,30)
     def bar(o,c,h=None,v=2000):return {"open":o,"close":c,"high":max(o,c) if h is None else h,"low":min(o,c),"volume":v}
     b={i:bar(110,110.5,111) for i in range(15)}
     b[5]=bar(110.5,111.2,111.4); b[14]=bar(110,109,110)
+    assert opening_watch(b,100,109,1000,0,PUT_CAP_MIN)==[]
+    assert opening_watch({},100,109,1000,1,PUT_CAP_MIN)==[]
+    assert opening_watch(b,100,109,1000,1,PUT_CAP_MIN)==["PUT","CALL"]
+    assert opening_watch(b,100,110,1000,1,PUT_CAP_MIN)==["CALL"]
+    assert opening_watch(b,100,109,1000,1,PUT_CAP_MIN-1)==["CALL"]
+    assert opening_watch(b,100,109,None,1,PUT_CAP_MIN)==["PUT"]
+    assert opening_watch(b,100,109,1000,1,CAP_MIN-1)==[]
+    assert opening_watch(b,105,109,1000,1,PUT_CAP_MIN)==[]
+    assert opening_watch({0:bar(108,108)},100,107,1000,1,PUT_CAP_MIN)==["PUT"]
+    candidate=opening_message({"ticker":"TEST","cap":PUT_CAP_MIN},["PUT","CALL"],d,110,100,109)
+    assert all(x in candidate for x in ("财报开盘候选","不提前下单","09:45 ET","09:36 ET","PUT候选","CALL候选","正式确认后"))
     assert signal(b,100,109,1000,5,PUT_CAP_MIN)==[]
     assert [x[:2] for x in signal(b,100,109,1000,6,PUT_CAP_MIN)]==[("CALL",6)]
     assert [x[:2] for x in signal(b,100,109,1000,15,PUT_CAP_MIN)]==[("PUT",15),("CALL",6)]
@@ -443,7 +540,8 @@ def self_test():
         parts=list(parsed.iter_parts())
         assert len(parts)==2 and json.loads(parts[0].get_payload(decode=True))["content"]==msg
         assert parts[1].get_payload(decode=True)==png
-    print("Self-test passed: thresholds, completed bars, first breakout, missing data, events, levels, PNG and multipart payload.")
+    self_test_opening_flow()
+    print("Self-test passed: opening candidates, thresholds, completed bars, first breakout, missing data, events, levels, PNG and multipart payload.")
 
 def smoke():
     stocks=universe()
