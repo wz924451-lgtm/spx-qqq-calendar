@@ -88,24 +88,71 @@ def event_in_window(recent, start, end):
         if start<=tm<end: hits.append(tm)
     return min(hits) if hits else None
 
-def earnings_candidates(stocks,start,end):
+def no_known_financial_filing(filings,start,end):
+    """True only if the available recent SEC history certifies the requested window.
+
+    Exclude 8-K Item 2.02 and 10-Q/K (including amendments); an absent or
+    malformed relevant record/coverage is unknown, never an eligible ticker.
+    This checks public filings, not a complete earnings-release calendar.
+    """
+    try:
+        recent=filings["recent"]
+        forms,items,stamps=(recent[k] for k in ("form","items","acceptanceDateTime"))
+        if not forms or len(forms)!=len(items) or len(forms)!=len(stamps):
+            return None
+        times=[]
+        blocked=False
+        for form,item,stamp in zip(forms,items,stamps):
+            relevant=form in ("8-K","8-K/A","10-Q","10-Q/A","10-K","10-K/A")
+            try:
+                tm=datetime.fromisoformat(stamp.replace("Z","+00:00"))
+                if tm.tzinfo is None:raise ValueError("timezone")
+                tm=tm.astimezone(ET)
+            except Exception:
+                if relevant:return None
+                continue
+            times.append(tm)
+            if not relevant or not start<=tm<end:continue
+            if form in ("8-K","8-K/A"):
+                if not isinstance(item,str) or not item.strip():return None
+                if "2.02" in item:blocked=True
+            else:
+                blocked=True
+        if not times:return None
+        # SEC supplies older archive files when recent filings do not extend
+        # far enough. Do not certify if the requested start is in that archive.
+        if filings.get("files") and min(times)>start:return None
+        return not blocked
+    except Exception:return None
+
+def scan_disclosures(stocks,start,end,non_start=None):
     def check(r):
         try:
-            recent=json.loads(read(f"{SEC_ROOT}CIK{r['cik']:010}.json",True,timeout=6))["filings"]["recent"]
-            return r,event_in_window(recent,start,end),True
-        except Exception: return r,None,False
+            filings=json.loads(read(f"{SEC_ROOT}CIK{r['cik']:010}.json",True,timeout=6))["filings"]
+            event=event_in_window(filings["recent"],start,end)
+            cleared=no_known_financial_filing(filings,non_start,end) if non_start is not None else None
+            return r,event,True,cleared
+        except Exception:return r,None,False,None
     with ThreadPoolExecutor(max_workers=8) as pool:
         result=list(pool.map(check,stocks))
-    failed_rows=[r for r,_,valid in result if not valid]
+    failed_rows=[r for r,_,valid,_ in result if not valid]
     if failed_rows:
         with ThreadPoolExecutor(max_workers=4) as pool:
             retry=list(pool.map(check,failed_rows))
         result=[x for x in result if x[2]]+retry
-    failures=[r["ticker"] for r,_,valid in result if not valid]
+    failures=[r["ticker"] for r,_,valid,_ in result if not valid]
     print(f"SEC coverage {len(result)-len(failures)}/{len(result)}; missing {','.join(failures) or 'none'}",flush=True)
     if len(failures)>len(stocks)*0.15:
         raise RuntimeError("SEC disclosure coverage inadequate; no unreliable alerts")
-    return {r["ticker"]:{**r,"event":tm} for r,tm,valid in result if valid and tm is not None},len(result)-len(failures)
+    cert={"checked":sum(valid and cleared is not None for _,_,valid,cleared in result),
+          "eligible":[r for r,_,valid,cleared in result if valid and cleared is True]}
+    if non_start is not None:
+        print(f"Non-earnings exclusion coverage {cert['checked']}/{len(stocks)}; eligible {len(cert['eligible'])}",flush=True)
+    return {r["ticker"]:{**r,"event":tm} for r,tm,valid,_ in result if valid and tm is not None},len(result)-len(failures),cert
+
+def earnings_candidates(stocks,start,end):
+    candidates,checked,_=scan_disclosures(stocks,start,end)
+    return candidates,checked
 
 def valid(x):
     return isinstance(x,(int,float)) and math.isfinite(x) and x>0
@@ -305,24 +352,126 @@ def send(msg,png=None):
 def wait_for(tm):
     while now()<tm: time.sleep(min(5,max(0.1,(tm-now()).total_seconds())))
 
+def public_time(value):
+    tm=datetime.fromisoformat(value.replace("Z","+00:00"))
+    if tm.tzinfo is None:raise ValueError("missing timezone")
+    return tm.astimezone(ET)
+
+def validate_lowgap_snapshot(meta,d,expected_start):
+    if meta["version"]!=1 or meta["date"]!=d.isoformat():raise ValueError("wrong low-gap snapshot date/version")
+    start,cut,made=(public_time(meta[k]) for k in ("start","cutoff","prepared_at"))
+    if start!=expected_start or not at(d,9,25)<=cut<=at(d,9,30) or not cut<=made<=at(d,9,34) or made>now()+timedelta(minutes=1):
+        raise ValueError("low-gap snapshot stale/wrong window")
+    universe,checked=meta["universe"],meta["checked"]
+    if not isinstance(universe,int) or not isinstance(checked,int) or universe<50 or not .85*universe<=checked<=universe:
+        raise ValueError("insufficient low-gap SEC coverage")
+    out={};ciks=set()
+    for row in meta["eligible"]:
+        t=row["ticker"];cik=row["cik"];cap=row["cap"];updated=public_time(row["updated"])
+        if not re.fullmatch("[A-Z]{1,5}",t) or t in out or not isinstance(cik,int) or cik<=0 or cik in ciks or not valid(cap) or cap<CAP_MIN:
+            raise ValueError("invalid low-gap ticker certificate")
+        if not made-timedelta(days=7)<=updated<=made+timedelta(minutes=1):
+            raise ValueError("stale/future cap snapshot")
+        out[t]=row;ciks.add(cik)
+    if len(out)>checked:raise ValueError("eligible exceeds checked")
+    return out
+
+def validate_lowgap_close(meta,d,d0,expected_start,previous):
+    if meta["version"]!=1 or meta["date"]!=d.isoformat() or meta["signal_date"]!=d0.isoformat():
+        raise ValueError("wrong close certificate dates")
+    start,cut,made=(public_time(meta[k]) for k in ("start","cutoff","prepared_at"))
+    if start!=expected_start or not at(d,15,47)<=cut<at(d,15,55) or not cut<=made<=at(d,15,58) or made>now()+timedelta(minutes=1):
+        raise ValueError("close certificate stale/wrong window")
+    total,checked=meta["universe"],meta["checked"]
+    if not isinstance(total,int) or not isinstance(checked,int) or total!=len(previous) or not .85*total<=checked<=total:
+        raise ValueError("insufficient close SEC coverage")
+    eligible=set()
+    for row in meta["eligible"]:
+        t=row["ticker"]
+        if t not in previous or t in eligible or row["cik"]!=previous[t]["cik"]:
+            raise ValueError("invalid close ticker certificate")
+        eligible.add(t)
+    if len(eligible)>checked:raise ValueError("eligible exceeds checked")
+    return eligible
+
+def existing_cache():
+    # A caller may materialize the exact current public JSON before prepare.
+    # If absent, the same public repo API supplies it without new permissions.
+    try:return json.loads(Path("earnings_disclosures.json").read_text())
+    except Exception:return fetch_cache()
+
+def previous_lowgap_snapshot(d,days):
+    try:
+        previous=existing_cache()
+        if previous["date"]==days[-1].isoformat():
+            meta=previous.get("non_earnings")
+        elif previous["date"]==d.isoformat():
+            meta=previous.get("previous_non_earnings")
+        else:meta=None
+        if meta is not None:
+            validate_lowgap_snapshot(meta,days[-1],at(days[-3],9,30))
+            return meta
+    except Exception:pass
+    print("No certified previous-session low-gap snapshot; next-day entry will skip missing D0",flush=True)
+    return None
+
 def prepare():
     """Run on a computer with lawful SEC access; output public filing metadata only."""
     d=now().date();info=sessions(d)
     if info is None:
         print("Market closed; no cache");return
-    _,prior_close=info
+    days,prior_close=info
+    previous=previous_lowgap_snapshot(d,days)
     stocks=universe()
     opening=at(d,9,30)
     cutoff=min(now(),opening)
-    candidates,checked=earnings_candidates(stocks,prior_close,cutoff)
+    start=at(days[-2],9,30)
+    candidates,checked,cert=scan_disclosures(stocks,prior_close,cutoff,start)
+    made=now()
+    meta={"version":1,"date":d.isoformat(),"start":start.isoformat(),"cutoff":cutoff.isoformat(),
+          "prepared_at":made.isoformat(),"universe":len(stocks),"checked":cert["checked"],"eligible":cert["eligible"]}
+    # Adding fields is backwards-compatible. Earnings delivery must not rely
+    # on the optional low-gap certificate being complete or the prior cache.
     payload={"version":1,"date":d.isoformat(),"start":prior_close.isoformat(),"cutoff":cutoff.isoformat(),
-             "prepared_at":now().isoformat(),"universe":len(stocks),"checked":checked,
-             "candidates":[{**r,"event":r["event"].isoformat()} for r in candidates.values()]}
+             "prepared_at":made.isoformat(),"universe":len(stocks),"checked":checked,
+             "candidates":[{**r,"event":r["event"].isoformat()} for r in candidates.values()],
+             "non_earnings":meta,"previous_non_earnings":previous}
+    try:validate_lowgap_snapshot(meta,d,start)
+    except Exception as e:print(f"Low-gap snapshot unusable ({type(e).__name__}); earnings cache still valid for its original checks",flush=True)
     Path("earnings_disclosures.json").write_text(json.dumps(payload,ensure_ascii=False,indent=2)+"\n")
     print(f"Prepared {len(candidates)} actual public SEC earnings candidates for {d}, coverage {checked}/{len(stocks)}.")
 
-def fetch_cache():
-    url="https://api.github.com/repos/wz924451-lgtm/spx-qqq-calendar/contents/earnings_disclosures.json?ref=main"
+def prepare_lowgap_close():
+    """Fresh near-close public SEC certificate for prior-session candidates."""
+    d=now().date();info=sessions(d)
+    if info is None:print("Market closed; no close cache");return
+    days,prior_close=info;d0=days[-1]
+    import exchange_calendars as xc
+    import pandas as pd
+    cal=xc.get_calendar("XNYS",start=str(d-timedelta(days=10)),end=str(d+timedelta(days=2)))
+    if prior_close!=at(d0,16,0) or cal.session_close(pd.Timestamp(d)).to_pydatetime().astimezone(ET)!=at(d,16,0):
+        print("D0 or D1 shortened session; no close certificate");return
+    if not at(d,15,47)<=now()<at(d,15,55):
+        raise RuntimeError("Close SEC prep must start 15:47–15:54 ET")
+    source=existing_cache()
+    if source["date"]!=d.isoformat():raise RuntimeError("Missing same-session morning cache")
+    start=at(days[-3],9,30)
+    previous=validate_lowgap_snapshot(source["previous_non_earnings"],d0,start)
+    # D0 cap is the screen; never demand that D1 price changes preserve cap.
+    cutoff=now()
+    if cutoff>=at(d,15,55):raise RuntimeError("Close cache cutoff elapsed")
+    _,_,cert=scan_disclosures(list(previous.values()),prior_close,cutoff,start)
+    payload={"version":1,"date":d.isoformat(),"signal_date":d0.isoformat(),"start":start.isoformat(),
+             "cutoff":cutoff.isoformat(),"prepared_at":now().isoformat(),"universe":len(previous),
+             "checked":cert["checked"],"eligible":[{"ticker":r["ticker"],"cik":r["cik"]} for r in cert["eligible"]]}
+    validate_lowgap_close(payload,d,d0,start,previous)
+    Path("lowgap_disclosures_close.json").write_text(json.dumps(payload,ensure_ascii=False,indent=2)+"\n")
+    print(f"Prepared low-gap SEC close certificate: D0 {d0}; D1 {d}; eligible {len(payload['eligible'])}/{len(previous)}, cutoff {cutoff:%H:%M:%S} ET",flush=True)
+
+def fetch_public_json(filename):
+    if filename not in ("earnings_disclosures.json","lowgap_disclosures_close.json"):
+        raise ValueError("unsupported public metadata file")
+    url=f"https://api.github.com/repos/wz924451-lgtm/spx-qqq-calendar/contents/{filename}?ref=main"
     headers={"User-Agent":"earnings-watch","Accept":"application/vnd.github+json","Cache-Control":"no-cache"}
     token=os.getenv("GITHUB_TOKEN")
     if token:headers["Authorization"]="Bearer "+token
@@ -330,7 +479,10 @@ def fetch_cache():
         with urlopen(Request(url,headers=headers),timeout=6) as r:
             meta=json.load(r)
         return json.loads(base64.b64decode(meta["content"]))
-    except Exception:raise RuntimeError("Public earnings disclosure cache unavailable") from None
+    except Exception:raise RuntimeError(f"Public {filename} unavailable") from None
+
+def fetch_cache():
+    return fetch_public_json("earnings_disclosures.json")
 
 def validate_cache(payload,d,prior_close,earliest):
     if payload["version"]!=1 or payload["date"]!=d.isoformat():raise ValueError("wrong date")
@@ -489,7 +641,45 @@ def self_test_opening_flow():
             assert "CALL" in delivered[1][1] and "财报观察" in delivered[1][1] and delivered[1][2]==b"test"
             assert "PUT" in delivered[2][1] and "财报观察" in delivered[2][1] and delivered[2][2]==b"test"
 
+def self_test_lowgap_certificates():
+    from unittest.mock import patch
+    import sys
+    d=date(2026,12,28); d0=date(2026,12,24); start=at(date(2026,12,22),9,30)
+    cutoff=at(d,15,48)
+    j={"recent":{"form":["8-K","10-Q"],"items":["8.01",""],
+                 "acceptanceDateTime":["2026-12-28T17:30:00Z","2026-12-01T17:00:00Z"]},"files":[]}
+    assert no_known_financial_filing(j,start,cutoff) is True
+    j["recent"]["items"][0]="2.02,9.01"
+    assert no_known_financial_filing(j,start,cutoff) is False
+    j["recent"]["acceptanceDateTime"][0]="2026-12-28T21:30:00Z" # later than cutoff
+    assert no_known_financial_filing(j,start,cutoff) is True
+    j["recent"]["acceptanceDateTime"][0]=""
+    assert no_known_financial_filing(j,start,cutoff) is None
+    j["recent"]["acceptanceDateTime"][0]="2026-12-28T17:30:00Z"
+    j["recent"]["form"][0]="10-K"
+    assert no_known_financial_filing(j,start,cutoff) is False
+    j["recent"]["form"]=["8-K"]
+    assert no_known_financial_filing(j,start,cutoff) is None
+    row={"ticker":"TEST","cik":1,"cap":CAP_MIN,"updated":at(d0,8,30).isoformat()}
+    meta={"version":1,"date":d0.isoformat(),"start":start.isoformat(),"cutoff":at(d0,9,26).isoformat(),
+          "prepared_at":at(d0,9,28).isoformat(),"universe":100,"checked":95,"eligible":[row]}
+    close={"version":1,"date":d.isoformat(),"signal_date":d0.isoformat(),"start":start.isoformat(),
+           "cutoff":cutoff.isoformat(),"prepared_at":at(d,15,50).isoformat(),"universe":1,"checked":1,"eligible":[{"ticker":"TEST","cik":1}]}
+    with patch.object(sys.modules[__name__],"now",lambda:at(d,15,55)):
+        previous=validate_lowgap_snapshot(meta,d0,start)
+        assert list(previous)==["TEST"]
+        assert validate_lowgap_close(close,d,d0,start,previous)=={"TEST"}
+        for function in (lambda:validate_lowgap_snapshot({**meta,"checked":80},d0,start),
+                         lambda:validate_lowgap_snapshot({**meta,"date":"2026-12-23"},d0,start),
+                         lambda:validate_lowgap_close({**close,"cutoff":at(d,9,30).isoformat()},d,d0,start,previous),
+                         lambda:validate_lowgap_close({**close,"eligible":[{"ticker":"OTHER","cik":2}]},d,d0,start,previous)):
+            try:function()
+            except ValueError:pass
+            else:raise AssertionError("unusable low-gap certificate accepted")
+    print("Low-gap public SEC cache certificates self-tested (no network/Discord).")
+
 def self_test():
+    self_test_lowgap_certificates()
     d=date(2026,12,28); opening=at(d,9,30)
     def bar(o,c,h=None,v=2000):return {"open":o,"close":c,"high":max(o,c) if h is None else h,"low":min(o,c),"volume":v}
     b={i:bar(110,110.5,111) for i in range(15)}
@@ -556,6 +746,6 @@ def smoke():
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("--mode",choices=["self-test","smoke","notify","prepare"],default="self-test")
+    p.add_argument("--mode",choices=["self-test","smoke","notify","prepare","prepare-lowgap-close"],default="self-test")
     mode=p.parse_args().mode
-    {"self-test":self_test,"smoke":smoke,"notify":live,"prepare":prepare}[mode]()
+    {"self-test":self_test,"smoke":smoke,"notify":live,"prepare":prepare,"prepare-lowgap-close":prepare_lowgap_close}[mode]()
