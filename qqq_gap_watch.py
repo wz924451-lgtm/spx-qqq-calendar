@@ -52,21 +52,39 @@ def session(today):
     prev=cal.previous_session(idx)
     return stamp(cal.session_open(idx)),stamp(cal.session_close(idx)),prev.date(),stamp(cal.session_close(prev))
 
-def chart(sym,interval,span,prepost=False):
-    url=f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym)}?range={span}&interval={interval}&includePrePost={str(prepost).lower()}"
-    j=get_json(url)["chart"]
+# Alternate free endpoint; both hosts are Yahoo, not independent feeds.
+YAHOO_HOSTS=("query1.finance.yahoo.com","query2.finance.yahoo.com")
+
+def data_error(e):
+    code=getattr(e,"code",None)
+    return f"HTTP {code}" if isinstance(code,int) else type(e).__name__
+
+def chart_on_host(sym,interval,span,prepost,host):
+    url=f"https://{host}/v8/finance/chart/{quote(sym)}?range={span}&interval={interval}&includePrePost={str(prepost).lower()}"
+    # Same minimal user-agent that the working shares-only watcher uses.
+    j=get_json(url,timeout=7,ua="Mozilla/5.0")["chart"]
     if j.get("error") or not j.get("result"): raise ValueError("Yahoo chart unavailable")
     x=j["result"][0]
     if x.get("meta",{}).get("symbol")!=sym: raise ValueError("symbol mismatch")
     df=pd.DataFrame(x["indicators"]["quote"][0],index=pd.to_datetime(x["timestamp"],unit="s",utc=True).tz_convert(NY))
+    if df.empty: raise ValueError("empty chart")
     return df[["open","high","low","close"]].sort_index()
 
-def market(sym,op,prev_day,cut):
-    daily=chart(sym,"1d","10d")
+def chart(sym,interval,span,prepost=False,host=None):
+    last=None
+    for h in ((host,) if host else YAHOO_HOSTS):
+        try:return chart_on_host(sym,interval,span,prepost,h)
+        except Exception as e:
+            last=e
+            print(f"{sym} {interval} {h}: {data_error(e)}",flush=True)
+    raise last
+
+def market(sym,op,prev_day,cut,host=None):
+    daily=chart(sym,"1d","10d",host=host)
     pp=daily[daily.index.date==prev_day]
     if len(pp)!=1 or not valid_price(pp.close.iloc[0]): raise ValueError(sym+" prior close missing")
     prior=round(float(pp.close.iloc[0]),2)
-    bars=chart(sym,"1m","5d")
+    bars=chart(sym,"1m","5d",host=host)
     expected=pd.date_range(op,cut-pd.Timedelta(minutes=1),freq="min")
     # Require exact current-session completed minutes. Never use stale yesterday data.
     bars=bars[~bars.index.duplicated(keep=False)].reindex(expected)
@@ -78,12 +96,12 @@ def market(sym,op,prev_day,cut):
         raise ValueError(sym+" daily/minute open mismatch")
     return snapshot(prior,opening,bars)
 
-def premarket(sym,op,prev,cut):
-    daily=chart(sym,"1d","10d")
+def premarket(sym,op,prev,cut,host=None):
+    daily=chart(sym,"1d","10d",host=host)
     pp=daily[daily.index.date==prev]
     if len(pp)!=1 or not valid_price(pp.close.iloc[0]): raise ValueError(sym+" prior close missing")
     prior=round(float(pp.close.iloc[0]),2)
-    bars=chart(sym,"1m","5d",prepost=True)
+    bars=chart(sym,"1m","5d",prepost=True,host=host)
     bars=bars[(bars.index.date==op.date()) & (bars.index<cut) & (bars.index>=op.normalize()+pd.Timedelta(hours=4))]
     bars=bars[~bars.index.duplicated(keep=False)].dropna(subset=["close"])
     if bars.empty or not valid_price(bars.close.iloc[-1]) or cut-bars.index[-1]>pd.Timedelta(minutes=3):
@@ -94,10 +112,17 @@ def premarket(sym,op,prev,cut):
 def market_retry(sym,op,prev,cut,pre=False):
     last=None
     for i in range(3):
-        try: return (premarket if pre else market)(sym,op,prev,cut)
-        except Exception as e:
-            last=e
-            if i<2:time.sleep(5)
+        for host in YAHOO_HOSTS:
+            try:
+                # Rebuild the entire snapshot on one endpoint. A partial/stale
+                # response never passes just because its HTTP request succeeded.
+                result=(premarket if pre else market)(sym,op,prev,cut,host=host)
+                print(f"{sym} snapshot verified via {host}, cutoff {cut:%H:%M} ET",flush=True)
+                return result
+            except Exception as e:
+                last=e
+                print(f"{sym} snapshot rejected via {host}: {data_error(e)}",flush=True)
+        if i<2:time.sleep(5)
     raise last
 
 def snapshot(prior,opening,bars):
@@ -751,6 +776,44 @@ def watch_self_test():
     assert watch_plan(summer,summer+pd.Timedelta(hours=6,minutes=30))[0][1].strftime("%H:%M %Z")=="09:25 EDT"
     print("Early opening watcher self-test passed (synthetic clocks, no Discord send)")
 
+def fallback_self_test():
+    from unittest.mock import patch
+    from urllib.error import HTTPError
+    op=pd.Timestamp("2026-12-29 09:30",tz=NY)
+    prev=date(2026,12,28)
+    cut=op+pd.Timedelta(minutes=5)
+    d=pd.DataFrame({k:[100.] for k in ("open","high","low","close")},index=pd.DatetimeIndex([op-pd.Timedelta(days=1)]))
+    bars=pd.DataFrame({k:[101.]*5 for k in ("open","high","low","close")},index=pd.date_range(op,periods=5,freq="min"))
+    calls=[]
+    def fake_chart(sym,interval,span,prepost,host):
+        calls.append((host,interval))
+        if interval=="1d":return d
+        return bars.iloc[:-1] if host==YAHOO_HOSTS[0] else bars
+    with patch(__name__+".chart_on_host",side_effect=fake_chart):
+        q=market_retry("QQQ",op,prev,cut)
+        assert abs(q["gap"]-1)<1e-9 and q["last"]==101
+    assert calls==[(YAHOO_HOSTS[0],"1d"),(YAHOO_HOSTS[0],"1m"),(YAHOO_HOSTS[1],"1d"),(YAHOO_HOSTS[1],"1m")]
+    def fail_primary(sym,interval,span,prepost,host):
+        if host==YAHOO_HOSTS[0]:raise HTTPError("https://"+host,503,"test",{},None)
+        return d if interval=="1d" else bars
+    with patch(__name__+".chart_on_host",side_effect=fail_primary):
+        assert market_retry("QQQ",op,prev,cut)["last"]==101
+    with patch(__name__+".chart_on_host",return_value=d),patch(__name__+".time.sleep"):
+        try:market_retry("QQQ",op,prev,cut)
+        except ValueError:pass
+        else:raise AssertionError("stale source must be rejected")
+    # Premarket cut must also reject stale minutes and use the alternate host.
+    pcut=op-pd.Timedelta(minutes=5)
+    good=bars.copy();good.index=pd.date_range(pcut-pd.Timedelta(minutes=5),periods=5,freq="min")
+    def fake_pre(sym,interval,span,prepost,host):
+        if interval=="1d":return d
+        assert prepost
+        return good.iloc[:1] if host==YAHOO_HOSTS[0] else good
+    with patch(__name__+".chart_on_host",side_effect=fake_pre):
+        assert premarket("SOXX",op,prev,pcut,host=YAHOO_HOSTS[1])["at"]==pcut
+        assert market_retry("SOXX",op,prev,pcut,pre=True)["at"]==pcut
+    print("Yahoo alternate endpoint self-test passed (HTTP failure, incomplete bars, stale premarket; no Discord)")
+
 def main():
     a=argparse.ArgumentParser()
     a.add_argument("--stage",type=int,choices=WINDOWS,default=5)
@@ -760,7 +823,7 @@ def main():
     a.add_argument("--date",type=date.fromisoformat,help="historical preview, never notify")
     a.add_argument("--force-context",action="store_true",help="preview sources on a non-gap date; no notification")
     args=a.parse_args()
-    if args.self_test:self_test();event_self_test();watch_self_test();return
+    if args.self_test:self_test();event_self_test();watch_self_test();fallback_self_test();return
     if args.watch:
         if args.date or args.force_context:raise SystemExit("Live watcher cannot run historical/force-context preview")
         info=session(pd.Timestamp.now(tz=NY).date())
