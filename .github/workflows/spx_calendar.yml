@@ -116,6 +116,40 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt 'lxml>=5,<7'
       - run: python qqq_gap_watch.py --self-test
+      - name: Validate available endpoints (push only, no Discord)
+        if: github.event_name == 'push'
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import qqq_gap_watch as q
+          from concurrent.futures import ThreadPoolExecutor
+          now=q.pd.Timestamp.now(tz=q.NY)
+          info=q.session(now.date())
+          if info is None:
+              print("Endpoint probe skipped: non-trading day")
+              raise SystemExit(0)
+          op,close,prev,_=info
+          windows=[(stage,op-q.pd.Timedelta(minutes=5) if stage==0 else op+q.pd.Timedelta(minutes=stage))
+                   for stage in q.WINDOWS]
+          completed=[(stage,cut) for stage,cut in windows if cut+q.pd.Timedelta(minutes=2)<=min(now,close)]
+          if not completed:
+              print("Endpoint probe skipped: no completed window")
+              raise SystemExit(0)
+          stage,cut=completed[-1]
+          def probe(item):
+              host,sym=item
+              try:
+                  (q.premarket if stage==0 else q.market)(sym,op,prev,cut,host=host)
+                  print(f"Endpoint probe PASS {host} {sym} {cut:%H:%M} ET",flush=True)
+                  return sym,True
+              except Exception as exc:
+                  print(f"Endpoint probe FAIL {host} {sym} {cut:%H:%M} ET: {q.data_error(exc)}",flush=True)
+                  return sym,False
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              results=list(pool.map(probe,[(host,sym) for host in q.YAHOO_HOSTS for sym in ("QQQ","SOXX")]))
+          if not all(any(s==sym and ok for s,ok in results) for sym in ("QQQ","SOXX")):
+              raise SystemExit(1)
+          PY
       - name: Opening event watcher (first scheduled attempt) or manual preview
         if: (github.event_name == 'schedule' && github.run_attempt == 1) || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'gap-preview' || inputs.mode == 'gap-premarket-preview'))
         env:
