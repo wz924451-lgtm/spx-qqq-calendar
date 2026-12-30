@@ -1,1 +1,476 @@
-{"version":0,"date":"2000-01-01","signal_date":"2000-01-01","status":"uninitialized; not a valid certificate"}
+{
+  "version": 1,
+  "date": "2026-12-30",
+  "signal_date": "2026-12-29",
+  "start": "2026-12-24T09:30:00-05:00",
+  "cutoff": "2026-12-30T15:47:02.048835-05:00",
+  "prepared_at": "2026-12-30T15:47:33.664479-05:00",
+  "universe": 116,
+  "checked": 116,
+  "eligible": [
+    {
+      "ticker": "AAPL",
+      "cik": 320193
+    },
+    {
+      "ticker": "ABBV",
+      "cik": 1551152
+    },
+    {
+      "ticker": "ABNB",
+      "cik": 1559720
+    },
+    {
+      "ticker": "ABT",
+      "cik": 1800
+    },
+    {
+      "ticker": "ADI",
+      "cik": 6281
+    },
+    {
+      "ticker": "ADP",
+      "cik": 8670
+    },
+    {
+      "ticker": "AMAT",
+      "cik": 6951
+    },
+    {
+      "ticker": "AMD",
+      "cik": 2488
+    },
+    {
+      "ticker": "AMGN",
+      "cik": 318154
+    },
+    {
+      "ticker": "AMZN",
+      "cik": 1018724
+    },
+    {
+      "ticker": "ANET",
+      "cik": 1596532
+    },
+    {
+      "ticker": "ANT",
+      "cik": 2130357
+    },
+    {
+      "ticker": "APH",
+      "cik": 820313
+    },
+    {
+      "ticker": "APP",
+      "cik": 1751008
+    },
+    {
+      "ticker": "AVGO",
+      "cik": 1730168
+    },
+    {
+      "ticker": "AXP",
+      "cik": 4962
+    },
+    {
+      "ticker": "BA",
+      "cik": 12927
+    },
+    {
+      "ticker": "BAC",
+      "cik": 70858
+    },
+    {
+      "ticker": "BKNG",
+      "cik": 1075531
+    },
+    {
+      "ticker": "BMY",
+      "cik": 14272
+    },
+    {
+      "ticker": "C",
+      "cik": 831001
+    },
+    {
+      "ticker": "CAT",
+      "cik": 18230
+    },
+    {
+      "ticker": "CME",
+      "cik": 1156375
+    },
+    {
+      "ticker": "COF",
+      "cik": 927628
+    },
+    {
+      "ticker": "COP",
+      "cik": 1163165
+    },
+    {
+      "ticker": "COST",
+      "cik": 909832
+    },
+    {
+      "ticker": "CRM",
+      "cik": 1108524
+    },
+    {
+      "ticker": "CRWD",
+      "cik": 1535527
+    },
+    {
+      "ticker": "CSCO",
+      "cik": 858877
+    },
+    {
+      "ticker": "CVS",
+      "cik": 64803
+    },
+    {
+      "ticker": "CVX",
+      "cik": 93410
+    },
+    {
+      "ticker": "DE",
+      "cik": 315189
+    },
+    {
+      "ticker": "DELL",
+      "cik": 1571996
+    },
+    {
+      "ticker": "DHR",
+      "cik": 313616
+    },
+    {
+      "ticker": "DIS",
+      "cik": 1744489
+    },
+    {
+      "ticker": "DUK",
+      "cik": 1326160
+    },
+    {
+      "ticker": "EQIX",
+      "cik": 1101239
+    },
+    {
+      "ticker": "FTNT",
+      "cik": 1262039
+    },
+    {
+      "ticker": "GD",
+      "cik": 40533
+    },
+    {
+      "ticker": "GE",
+      "cik": 40545
+    },
+    {
+      "ticker": "GEV",
+      "cik": 1996810
+    },
+    {
+      "ticker": "GILD",
+      "cik": 882095
+    },
+    {
+      "ticker": "GOOGL",
+      "cik": 1652044
+    },
+    {
+      "ticker": "GS",
+      "cik": 886982
+    },
+    {
+      "ticker": "HCA",
+      "cik": 860730
+    },
+    {
+      "ticker": "HD",
+      "cik": 354950
+    },
+    {
+      "ticker": "IBKR",
+      "cik": 1381197
+    },
+    {
+      "ticker": "IBM",
+      "cik": 51143
+    },
+    {
+      "ticker": "ICE",
+      "cik": 1571949
+    },
+    {
+      "ticker": "INTC",
+      "cik": 50863
+    },
+    {
+      "ticker": "ISRG",
+      "cik": 1035267
+    },
+    {
+      "ticker": "JNJ",
+      "cik": 200406
+    },
+    {
+      "ticker": "JPM",
+      "cik": 19617
+    },
+    {
+      "ticker": "KLAC",
+      "cik": 319201
+    },
+    {
+      "ticker": "KO",
+      "cik": 21344
+    },
+    {
+      "ticker": "LLY",
+      "cik": 59478
+    },
+    {
+      "ticker": "LMT",
+      "cik": 936468
+    },
+    {
+      "ticker": "LOW",
+      "cik": 60667
+    },
+    {
+      "ticker": "LRCX",
+      "cik": 707549
+    },
+    {
+      "ticker": "MA",
+      "cik": 1141391
+    },
+    {
+      "ticker": "MAR",
+      "cik": 1048286
+    },
+    {
+      "ticker": "MCD",
+      "cik": 63908
+    },
+    {
+      "ticker": "MCK",
+      "cik": 927653
+    },
+    {
+      "ticker": "META",
+      "cik": 1326801
+    },
+    {
+      "ticker": "MO",
+      "cik": 764180
+    },
+    {
+      "ticker": "MRK",
+      "cik": 310158
+    },
+    {
+      "ticker": "MRSH",
+      "cik": 62709
+    },
+    {
+      "ticker": "MRVL",
+      "cik": 1835632
+    },
+    {
+      "ticker": "MS",
+      "cik": 895421
+    },
+    {
+      "ticker": "MSFT",
+      "cik": 789019
+    },
+    {
+      "ticker": "MU",
+      "cik": 723125
+    },
+    {
+      "ticker": "NEE",
+      "cik": 753308
+    },
+    {
+      "ticker": "NEM",
+      "cik": 1164727
+    },
+    {
+      "ticker": "NET",
+      "cik": 1477333
+    },
+    {
+      "ticker": "NFLX",
+      "cik": 1065280
+    },
+    {
+      "ticker": "NVDA",
+      "cik": 1045810
+    },
+    {
+      "ticker": "ORCL",
+      "cik": 1341439
+    },
+    {
+      "ticker": "PANW",
+      "cik": 1327567
+    },
+    {
+      "ticker": "PEP",
+      "cik": 77476
+    },
+    {
+      "ticker": "PFE",
+      "cik": 78003
+    },
+    {
+      "ticker": "PG",
+      "cik": 80424
+    },
+    {
+      "ticker": "PGR",
+      "cik": 80661
+    },
+    {
+      "ticker": "PH",
+      "cik": 76334
+    },
+    {
+      "ticker": "PLD",
+      "cik": 1045609
+    },
+    {
+      "ticker": "PLTR",
+      "cik": 1321655
+    },
+    {
+      "ticker": "PM",
+      "cik": 1413329
+    },
+    {
+      "ticker": "PWR",
+      "cik": 1050915
+    },
+    {
+      "ticker": "QCOM",
+      "cik": 804328
+    },
+    {
+      "ticker": "REGN",
+      "cik": 872589
+    },
+    {
+      "ticker": "RTX",
+      "cik": 101829
+    },
+    {
+      "ticker": "SBUX",
+      "cik": 829224
+    },
+    {
+      "ticker": "SCCO",
+      "cik": 1001838
+    },
+    {
+      "ticker": "SCHW",
+      "cik": 316709
+    },
+    {
+      "ticker": "SNOW",
+      "cik": 1640147
+    },
+    {
+      "ticker": "SO",
+      "cik": 92122
+    },
+    {
+      "ticker": "SPCX",
+      "cik": 1181412
+    },
+    {
+      "ticker": "SPGI",
+      "cik": 64040
+    },
+    {
+      "ticker": "SYK",
+      "cik": 310764
+    },
+    {
+      "ticker": "T",
+      "cik": 732717
+    },
+    {
+      "ticker": "TJX",
+      "cik": 109198
+    },
+    {
+      "ticker": "TMO",
+      "cik": 97745
+    },
+    {
+      "ticker": "TMUS",
+      "cik": 1283699
+    },
+    {
+      "ticker": "TSLA",
+      "cik": 1318605
+    },
+    {
+      "ticker": "TXN",
+      "cik": 97476
+    },
+    {
+      "ticker": "UBER",
+      "cik": 1543151
+    },
+    {
+      "ticker": "UNH",
+      "cik": 731766
+    },
+    {
+      "ticker": "UNP",
+      "cik": 100885
+    },
+    {
+      "ticker": "V",
+      "cik": 1403161
+    },
+    {
+      "ticker": "VLO",
+      "cik": 1035002
+    },
+    {
+      "ticker": "VRTX",
+      "cik": 875320
+    },
+    {
+      "ticker": "VZ",
+      "cik": 732712
+    },
+    {
+      "ticker": "WDC",
+      "cik": 106040
+    },
+    {
+      "ticker": "WELL",
+      "cik": 766704
+    },
+    {
+      "ticker": "WFC",
+      "cik": 72971
+    },
+    {
+      "ticker": "WMT",
+      "cik": 104169
+    },
+    {
+      "ticker": "XOM",
+      "cik": 2115436
+    }
+  ]
+}
